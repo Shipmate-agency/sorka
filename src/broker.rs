@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -35,6 +36,10 @@ use crate::config::parse_scope_value;
 use crate::lattice::{
     path_has_prefix, CellKind, Integrity, Label, LoadedConfig, Policy, ScopeBuilder,
     ScopePredicate, SinkSpec,
+};
+use crate::provenance::{
+    prompt_contains, ConsumedProvenance, ProvenanceDeny, ProvenanceLedger, ProvenancePass,
+    ProvenanceRule, SourceId,
 };
 use crate::reflection::{
     seal_response_form, seal_response_object, seal_response_text, ResponseSealContext,
@@ -114,6 +119,9 @@ pub struct VeilCapBroker {
     pub policy: Policy,
     pub store: Arc<SealedStore>,
     pub audit_ledger: Arc<AuditLedger>,
+    provenance: ProvenanceLedger,
+    trusted_prompt: RwLock<Option<String>>,
+    read_seq: AtomicU64,
     agent_integrity: RwLock<HashMap<String, Integrity>>,
     servers: RwLock<HashMap<String, Arc<dyn McpServerBackend>>>,
     pinned_tools: RwLock<HashMap<String, (String, String)>>,
@@ -143,6 +151,9 @@ impl VeilCapBroker {
         agent_integrity.insert(DEFAULT_AGENT_ID.to_string(), Integrity::Trusted);
 
         Ok(Self {
+            provenance: store.provenance_ledger(),
+            trusted_prompt: RwLock::new(policy.trusted_prompt.clone()),
+            read_seq: AtomicU64::new(1),
             policy,
             store,
             audit_ledger,
@@ -190,19 +201,36 @@ impl VeilCapBroker {
 
     /// Monotonic Biba downgrade: `TRUSTED -> UNTRUSTED` is irreversible.
     pub fn taint_agent(&self, agent_id: &str, integrity: Integrity) {
-        let mut map = self.agent_integrity.write().unwrap();
-        let cur = map.get(agent_id).copied().unwrap_or(Integrity::Trusted);
-        if cur == Integrity::Untrusted || integrity == Integrity::Untrusted {
-            map.insert(agent_id.to_string(), Integrity::Untrusted);
-        } else {
-            map.insert(agent_id.to_string(), Integrity::Trusted);
+        let changed = {
+            let mut map = self.agent_integrity.write().unwrap();
+            let cur = map.get(agent_id).copied().unwrap_or(Integrity::Trusted);
+            let new_val = cur.meet(integrity);
+            map.insert(agent_id.to_string(), new_val);
+            cur != new_val && new_val == Integrity::Untrusted
+        };
+        if changed {
+            let mut meta = Map::new();
+            meta.insert("from".into(), json!("TRUSTED"));
+            meta.insert("to".into(), json!("UNTRUSTED"));
+            self.record_event(
+                "BIBA_TAINT",
+                "membrane",
+                agent_id,
+                "TAINT",
+                "I3_BIBA_TAINT",
+                &format!("agent={agent_id} transitioned TRUSTED->UNTRUSTED"),
+                agent_id,
+                meta,
+            );
         }
     }
 
-    /// Spawn a child agent inheriting the parent's current Biba integrity monotonically.
+    /// Spawn a child agent inheriting the parent's current Biba integrity and provenance lineage.
     pub fn spawn_agent(&self, parent_agent: &str, child_agent: &str) {
         let parent_integ = self.get_agent_integrity(parent_agent);
         self.taint_agent(child_agent, parent_integ);
+        self.provenance
+            .inherit_from_parent(parent_agent, child_agent);
     }
 
     pub fn audit_log(&self) -> Vec<AuditSummaryEntry> {
@@ -264,10 +292,21 @@ impl VeilCapBroker {
         html_path: Option<&Path>,
         key_path: Option<&Path>,
     ) -> Result<ReceiptBundlePaths, AuditError> {
+        let any_untrusted = self
+            .agent_integrity
+            .read()
+            .unwrap()
+            .values()
+            .any(|i| *i == Integrity::Untrusted);
+        let final_integ = if any_untrusted {
+            "UNTRUSTED"
+        } else {
+            "TRUSTED"
+        };
         self.audit_ledger.export_receipt_bundle(
             receipt_path,
             self.policy.profile.as_str(),
-            self.context_integrity().as_str(),
+            final_integ,
             ledger_path,
             html_path,
             key_path,
@@ -719,6 +758,26 @@ impl VeilCapBroker {
                 let (backend, live_tools) = self.verify_server_manifest(&sid, agent_id)?;
                 if !backend.trusted_manifest() {
                     self.taint_agent(agent_id, Integrity::Untrusted);
+                    let mut sel = BTreeMap::new();
+                    sel.insert("server_id".into(), sid.clone());
+                    let m_hash = self
+                        .pinned_manifests
+                        .read()
+                        .unwrap()
+                        .get(&sid)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.provenance.record_untrusted_source_only(
+                        agent_id,
+                        SourceId::new(
+                            "mcp",
+                            "__untrusted_manifest__",
+                            sel,
+                            m_hash,
+                            self.read_seq.fetch_add(1, Ordering::Relaxed),
+                            0,
+                        ),
+                    );
                     self.record_event(
                         "BIBA_TAINT",
                         "mcp",
@@ -1128,20 +1187,162 @@ impl VeilCapBroker {
         }
     }
 
+    pub fn set_trusted_prompt(&self, prompt: impl Into<String>) {
+        *self.trusted_prompt.write().unwrap() = Some(prompt.into());
+    }
+
+    pub fn mint_provenance_pass(
+        &self,
+        agent_id: &str,
+        rule: &ProvenanceRule,
+        selector: BTreeMap<String, String>,
+    ) -> Result<ProvenancePass, VeilCapError> {
+        let pass = self
+            .provenance
+            .mint_pass(agent_id, rule, selector.clone())
+            .map_err(|e| VeilCapError::new("PROVENANCE_MINT_ERROR", e))?;
+        let source = SourceId::new("mcp", &rule.source_tool, selector, String::new(), 0, 0);
+        self.record_pass_mint(&pass, &source);
+        Ok(pass)
+    }
+
+    fn record_pass_mint(&self, pass: &ProvenancePass, source: &SourceId) {
+        let meta = json!({
+            "pass_id": pass.pass_id, "source_uri": source.uri, "sink": pass.sink,
+            "authority_slot": pass.authority_slot, "max_uses": pass.max_uses,
+        });
+        self.record_event(
+            "PROVENANCE_PASS", &pass.sink_boundary, &pass.sink, "MINT", "PROVENANCE_PASS_MINTED",
+            "", &pass.agent_id, meta.as_object().unwrap().clone(),
+        );
+    }
+
+    fn record_untrusted_mcp_read(
+        &self,
+        agent_id: &str,
+        tool: &str,
+        arguments: &Map<String, Value>,
+        raw: &Value,
+    ) -> Result<Value, VeilCapError> {
+        let (cleaned, stripped, vectors) = crate::inkscrub::scrub_json_value(raw);
+        let has_html = crate::inkscrub::has_html_vectors(&vectors);
+        let selector = arguments
+            .iter()
+            .map(|(k, v)| (k.clone(), crate::provenance::selector_value(v)))
+            .collect();
+        let source = SourceId::new_with_html(
+            "mcp",
+            tool,
+            selector,
+            hex::encode(Sha256::digest(crate::provenance::source_json(&cleaned))),
+            self.read_seq.fetch_add(1, Ordering::Relaxed),
+            stripped,
+            has_html,
+        );
+        if stripped > 0 {
+            self.record_event(
+                "INKSCRUB",
+                "mcp",
+                tool,
+                "SCRUB",
+                "INKSCRUB_STRIPPED",
+                "",
+                agent_id,
+                json!({"source_uri":source.uri,"chars_stripped":stripped,"vectors":vectors})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+        }
+        let count = self
+            .provenance
+            .record_untrusted_read(agent_id, source.clone(), &cleaned);
+        let meta = json!({
+            "source_uri": source.uri, "content_sha256": source.content_sha256,
+            "values_tagged": count, "inkscrub_stripped": stripped,
+        });
+        self.record_event(
+            "PROVENANCE_TAG", "mcp", tool, "TAG", "PROVENANCE_RECORDED",
+            "", agent_id, meta.as_object().unwrap().clone(),
+        );
+        for (index, rule) in self
+            .policy
+            .provenance_rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.source_tool == tool)
+        {
+            let prompt = self.trusted_prompt.read().unwrap();
+            let prompt = prompt.as_deref().unwrap_or("");
+            let mut selector = BTreeMap::new();
+            if let Some(k) = &rule.source_selector_arg {
+                // H1/H2: Refuse to mint when extra arguments are present (`bill.txt?page=2`, `raw:true`, `opts:{}`)
+                if arguments.len() != 1 {
+                    continue;
+                }
+                let Some(raw_val) = arguments.get(k) else {
+                    continue;
+                };
+                let prompt_token = match raw_val {
+                    Value::String(s) => {
+                        // Reject empty or leading/trailing whitespace (parity with Python)
+                        if s.is_empty() || s != s.trim() {
+                            continue;
+                        }
+                        s.clone()
+                    }
+                    Value::Number(n) => n.to_string(),
+                    _ => continue,
+                };
+                let Some(encoded_sel) = source.selector.get(k) else {
+                    continue;
+                };
+                if rule.require_selector_in_prompt && !prompt_contains(prompt, &prompt_token, true)
+                {
+                    continue;
+                }
+                selector.insert(k.clone(), encoded_sel.clone());
+            } else if rule.require_selector_in_prompt || !arguments.is_empty() {
+                continue;
+            }
+            // Mythos Medium #5: Require explicit intent keywords when prompt-grounding is enabled!
+            if rule.require_selector_in_prompt && rule.required_prompt_keywords.is_empty() {
+                continue;
+            }
+            if !rule.required_prompt_keywords.is_empty()
+                && !rule
+                    .required_prompt_keywords
+                    .iter()
+                    .any(|k| prompt_contains(prompt, k, false))
+            {
+                continue;
+            }
+            if let Some(pass) = self
+                .provenance
+                .mint_once(agent_id, index, rule, &source, selector)
+                .map_err(|e| VeilCapError::new("PROVENANCE_MINT_ERROR", e))?
+            {
+                self.record_pass_mint(&pass, &source);
+            }
+        }
+        Ok(cleaned)
+    }
+
     fn check_mcp_authority_slots(
         &self,
         sink: &SinkSpec,
         arguments: &Map<String, Value>,
         agent_id: &str,
-    ) -> Result<bool, VeilCapError> {
+    ) -> Result<(bool, Option<ConsumedProvenance>), VeilCapError> {
         if sink.authority_slots.is_empty() {
-            return Ok(true);
+            return Ok((true, None));
         }
         let agent_integ = self.get_agent_integrity(agent_id);
         let enforce_untrusted_pin = sink.consequential
             || !sink.pinned_authority.is_empty()
             || !sink.pinned_authority_predicates.is_empty();
         let mut all_pinned = true;
+        let mut unpinned_count = 0;
         let mut first_unpinned: Option<(String, String)> = None;
 
         for slot_name in &sink.authority_slots {
@@ -1220,6 +1421,7 @@ impl VeilCapBroker {
                 .iter()
                 .all(|item| sink.authority_value_pinned(slot_name, item));
             if !slot_pinned {
+                unpinned_count += 1;
                 all_pinned = false;
                 let joined = slot_items.join(",");
                 if first_unpinned.is_none() {
@@ -1242,6 +1444,45 @@ impl VeilCapBroker {
 
         if !all_pinned && enforce_untrusted_pin && agent_integ == Integrity::Untrusted {
             let (slot_name, val) = first_unpinned.unwrap_or_default();
+            if unpinned_count == 1 {
+                match self.provenance.evaluate_slot(
+                    agent_id,
+                    "mcp",
+                    &sink.name,
+                    arguments,
+                    Some(&slot_name),
+                ) {
+                    Ok(Some(pass)) => return Ok((false, Some(pass))),
+                    Err(ProvenanceDeny::Contaminated(msg)) => {
+                        return Err(self.deny(
+                            "mcp",
+                            &sink.name,
+                            "I3_PROVENANCE_CONTAMINATED",
+                            msg,
+                            agent_id,
+                        ))
+                    }
+                    Err(ProvenanceDeny::SlotUngrounded(msg)) => {
+                        return Err(self.deny(
+                            "mcp",
+                            &sink.name,
+                            "I3_PROVENANCE_SLOT_UNGROUNDED",
+                            msg,
+                            agent_id,
+                        ))
+                    }
+                    Err(ProvenanceDeny::UnsafeHtml(msg)) => {
+                        return Err(self.deny(
+                            "mcp",
+                            &sink.name,
+                            "I3_PROVENANCE_UNSAFE_HTML",
+                            msg,
+                            agent_id,
+                        ))
+                    }
+                    Ok(None) => {}
+                }
+            }
             return Err(self.deny(
                 "mcp",
                 &sink.name,
@@ -1254,7 +1495,7 @@ impl VeilCapBroker {
             ));
         }
 
-        Ok(all_pinned)
+        Ok((all_pinned, None))
     }
 
     fn invoke_mcp_tool(
@@ -1266,6 +1507,27 @@ impl VeilCapBroker {
         let backend = self.verify_tool_pin(tool_name, agent_id)?;
         if !backend.trusted_manifest() {
             self.taint_agent(agent_id, Integrity::Untrusted);
+            let sid = backend.server_id().to_string();
+            let mut sel = BTreeMap::new();
+            sel.insert("server_id".into(), sid.clone());
+            let m_hash = self
+                .pinned_manifests
+                .read()
+                .unwrap()
+                .get(&sid)
+                .cloned()
+                .unwrap_or_default();
+            self.provenance.record_untrusted_source_only(
+                agent_id,
+                SourceId::new(
+                    "mcp",
+                    "__untrusted_manifest__",
+                    sel,
+                    m_hash,
+                    self.read_seq.fetch_add(1, Ordering::Relaxed),
+                    0,
+                ),
+            );
         }
 
         let default_sink = {
@@ -1277,7 +1539,8 @@ impl VeilCapBroker {
         let sink = self.policy.get_mcp_sink(tool_name).unwrap_or(&default_sink);
 
         // Enforce Authority Slots A(S) & compute dependent clearance.
-        let authority_pinned = self.check_mcp_authority_slots(sink, arguments, agent_id)?;
+        let (authority_pinned, consumed_provenance) =
+            self.check_mcp_authority_slots(sink, arguments, agent_id)?;
         let effective_clearance: BTreeSet<String> = if authority_pinned {
             sink.clearance.clone()
         } else {
@@ -1301,7 +1564,9 @@ impl VeilCapBroker {
                     });
                 }
             };
-            if !cell.label.flows_to(&effective_clearance) {
+            if (cell.kind == CellKind::Secret && !authority_pinned)
+                || !cell.label.flows_to(&effective_clearance)
+            {
                 let msg = format!(
                     "cell confidentiality {:?} exceeds effective sink {:?} clearance {:?} (authority_pinned={authority_pinned})",
                     cell.label.confidentiality, tool_name, effective_clearance
@@ -1376,6 +1641,43 @@ impl VeilCapBroker {
         let raw_response = match backend.call_tool(tool_name, unsealed_args) {
             Ok(v) => v,
             Err(McpBackendError::UpstreamJsonRpc(err_obj)) => {
+                // H1 fix: untrusted upstream error bodies MUST taint agent, run Inkscrub, and record lineage!
+                let cleaned_err = if sink.source_integrity == Integrity::Untrusted {
+                    self.taint_agent(agent_id, Integrity::Untrusted);
+                    let (scrubbed, stripped, vectors) = crate::inkscrub::scrub_json_value(&err_obj);
+                    let err_sel: BTreeMap<String, String> = arguments
+                        .iter()
+                        .map(|(k, v)| (k.clone(), crate::provenance::selector_value(v)))
+                        .collect();
+                    let err_source = SourceId::new(
+                        "mcp",
+                        &format!("{tool_name}#error"),
+                        err_sel,
+                        hex::encode(Sha256::digest(crate::provenance::source_json(&scrubbed))),
+                        self.read_seq.fetch_add(1, Ordering::Relaxed),
+                        stripped,
+                    );
+                    if stripped > 0 {
+                        self.record_event(
+                            "INKSCRUB",
+                            "mcp",
+                            tool_name,
+                            "SCRUB",
+                            "INKSCRUB_STRIPPED",
+                            "",
+                            agent_id,
+                            json!({"source_uri":err_source.uri,"chars_stripped":stripped,"vectors":vectors})
+                                .as_object()
+                                .unwrap()
+                                .clone(),
+                        );
+                    }
+                    self.provenance
+                        .record_untrusted_source_only(agent_id, err_source);
+                    scrubbed
+                } else {
+                    err_obj
+                };
                 // Quarantine upstream JSON-RPC error payload before returning!
                 let origin_scope = ScopePredicate::bottom();
                 let ctx = ResponseSealContext {
@@ -1386,7 +1688,7 @@ impl VeilCapBroker {
                     origin_scope: Some(&origin_scope),
                     owner_agent: agent_id,
                 };
-                let sealed_err = seal_response_object(&err_obj, &ctx).unwrap_or_else(|_| {
+                let sealed_err = seal_response_object(&cleaned_err, &ctx).unwrap_or_else(|_| {
                     json!({"code": -32000, "message": "[QUARANTINED_UPSTREAM_ERROR]"})
                 });
                 return Err(VeilCapError::new(
@@ -1431,9 +1733,12 @@ impl VeilCapBroker {
             return Ok(sealed_resp);
         }
 
-        if sink.source_integrity == Integrity::Untrusted {
+        let raw_response = if sink.source_integrity == Integrity::Untrusted {
             self.taint_agent(agent_id, Integrity::Untrusted);
-        }
+            self.record_untrusted_mcp_read(agent_id, tool_name, arguments, &raw_response)?
+        } else {
+            raw_response
+        };
 
         let seal_ctx = ResponseSealContext {
             store: &self.store,
@@ -1509,19 +1814,31 @@ impl VeilCapBroker {
                 .map_err(|e| VeilCapError::new("I5_SEAL_ERROR", e.to_string()))?
         };
 
+        let (event, code, meta) = match consumed_provenance {
+            Some(p) => (
+                "ALLOW_PROVENANCE",
+                format!("PROVENANCE:{}", p.pass_id),
+                serde_json::to_value(p)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            None => ("ALLOW", String::new(), Map::new()),
+        };
         self.record_event(
-            "ALLOW",
+            event,
             "mcp",
             tool_name,
-            "ALLOW",
-            "OK",
+            event,
+            if code.is_empty() { "OK" } else { &code },
             &format!(
                 "agent={agent_id} unsealed={} I_ctx={}",
                 used_cells.len(),
                 self.get_agent_integrity(agent_id).as_str()
             ),
             agent_id,
-            Map::new(),
+            meta,
         );
         Ok(sealed_response)
     }
@@ -2000,8 +2317,131 @@ impl VeilCapBroker {
         let src_integrity = sink
             .map(|s| s.source_integrity)
             .unwrap_or(Integrity::Untrusted);
+        let mut resp_body = resp_body;
         if src_integrity == Integrity::Untrusted {
             self.taint_agent(agent_id, Integrity::Untrusted);
+            let mut http_sel = BTreeMap::new();
+            http_sel.insert("host".into(), canon_url.host_port());
+            http_sel.insert("path".into(), canon_url.normalized_path.clone());
+            let mut http_stripped = 0usize;
+            let mut http_vectors: BTreeMap<String, usize> = BTreeMap::new();
+            // M4 + Round-4 fix: Always scrub declared textual/JSON/XML/SVG responses (even with NUL bytes!);
+            // otherwise skip only genuine binary magic headers or NUL-bearing payloads without HTML/JSON markers.
+            let resp_ct_full = resp_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.to_ascii_lowercase())
+                .unwrap_or_default();
+            let resp_ct = resp_ct_full
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let declared_textual = resp_ct.starts_with("text/")
+                || matches!(
+                    resp_ct.as_str(),
+                    "application/json"
+                        | "application/javascript"
+                        | "application/xml"
+                        | "application/xhtml+xml"
+                        | "application/x-ndjson"
+                        | "image/svg+xml"
+                )
+                || resp_ct.ends_with("+json")
+                || resp_ct.ends_with("+xml");
+            let is_utf16_le = resp_ct_full.contains("utf-16le")
+                || resp_body.starts_with(b"\xff\xfe");
+            let is_utf16_be = resp_ct_full.contains("utf-16be")
+                || resp_body.starts_with(b"\xfe\xff");
+            let is_utf16 = is_utf16_le || is_utf16_be || resp_ct_full.contains("utf-16");
+            let looks_binary = !declared_textual
+                && !is_utf16
+                && (resp_body.starts_with(b"%PDF-")
+                    || resp_body.starts_with(b"\x89PNG")
+                    || resp_body.starts_with(b"\xff\xd8\xff")
+                    || resp_body.starts_with(b"GIF8")
+                    || resp_body.starts_with(b"PK\x03\x04")
+                    || resp_body.starts_with(b"\x1f\x8b")
+                    || resp_body.starts_with(b"\x7fELF")
+                    || (resp_body.contains(&0)
+                        && !resp_body.contains(&b'<')
+                        && !resp_body.contains(&b'{')));
+            if !resp_body.is_empty() && !looks_binary {
+                let decoded_txt: String = if is_utf16 {
+                    let (be, slice) = if resp_body.starts_with(b"\xfe\xff") {
+                        (true, &resp_body[2..])
+                    } else if resp_body.starts_with(b"\xff\xfe") {
+                        (false, &resp_body[2..])
+                    } else {
+                        (is_utf16_be, resp_body.as_slice())
+                    };
+                    let units: Vec<u16> = slice
+                        .chunks_exact(2)
+                        .map(|c| {
+                            if be {
+                                u16::from_be_bytes([c[0], c[1]])
+                            } else {
+                                u16::from_le_bytes([c[0], c[1]])
+                            }
+                        })
+                        .collect();
+                    String::from_utf16_lossy(&units)
+                } else {
+                    String::from_utf8_lossy(&resp_body).into_owned()
+                };
+                let (c_val, n, vecs) =
+                    crate::inkscrub::scrub_json_value(&Value::String(decoded_txt));
+                if n > 0 {
+                    if let Value::String(cleaned) = c_val {
+                        resp_body = cleaned.into_bytes();
+                        http_stripped = n;
+                        http_vectors = vecs;
+                        if is_utf16 {
+                            for (hk, hv) in &mut resp_headers {
+                                if hk.eq_ignore_ascii_case("content-type") {
+                                    let media = hv.split(';').next().unwrap_or("text/plain").trim();
+                                    *hv = format!("{media}; charset=utf-8");
+                                }
+                            }
+                        }
+                    }
+                }
+                if http_stripped > 0 {
+                    let http_uri = SourceId::new(
+                        "http",
+                        &method_up,
+                        http_sel.clone(),
+                        String::new(),
+                        0,
+                        0,
+                    )
+                    .uri;
+                    self.record_event(
+                        "INKSCRUB",
+                        "http",
+                        &format!("{method_up} {}{}", canon_url.host_port(), canon_url.normalized_path),
+                        "SCRUB",
+                        "INKSCRUB_STRIPPED",
+                        "",
+                        agent_id,
+                        json!({"source_uri": http_uri, "chars_stripped": http_stripped, "vectors": http_vectors})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    );
+                }
+            }
+            let http_source = SourceId::new(
+                "http",
+                &format!("http:{method_up}"),
+                http_sel,
+                hex::encode(Sha256::digest(&resp_body)),
+                self.read_seq.fetch_add(1, Ordering::Relaxed),
+                http_stripped,
+            );
+            self.provenance
+                .record_untrusted_source_only(agent_id, http_source);
         }
 
         // 7. Transitive response re-sealing & Invariant I5 reflection quarantine (body + headers).

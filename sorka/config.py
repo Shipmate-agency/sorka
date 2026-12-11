@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from typing import Any
 from .endorse import EndorsementCallback
 from .lattice import Integrity, Policy, ScopePredicate, SecurityProfile, SinkSpec
 from .membrane import VeilCapBroker
+from .provenance import ProvenanceRule, ValueKind
 
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -132,12 +134,75 @@ def load_config_dict(raw_cfg: dict[str, Any], *, extra_vars: dict[str, str] | No
     raw_profile = cfg.get("profile", "strict")
     profile = SecurityProfile(str(raw_profile).lower())
 
+    _ALLOWED_PROVENANCE_RULE_KEYS = frozenset(
+        {
+            "source_tool",
+            "source_selector_arg",
+            "sink_boundary",
+            "sink_tool",
+            "authority_slot",
+            "value_kind",
+            "grounded_data_slots",
+            "forbid_other_untrusted_sources",
+            "max_uses",
+            "ttl_seconds",
+            "require_selector_in_prompt",
+            "required_prompt_keywords",
+            "allow_html_provenance",
+        }
+    )
+    def _require_bool(obj: dict[str, Any], key: str, default: bool) -> bool:
+        if key not in obj:
+            return default
+        v = obj[key]
+        if not isinstance(v, bool):
+            raise ValueError(f"provenance_rules.{key} must be a boolean, got {v!r}")
+        return v
+
+    provenance_rules: list[ProvenanceRule] = []
+    for r_raw in cfg.get("provenance_rules", ()):
+        if not isinstance(r_raw, dict):
+            raise ValueError("provenance_rules entries must be JSON objects")
+        unknown_keys = set(r_raw.keys()) - _ALLOWED_PROVENANCE_RULE_KEYS
+        if unknown_keys:
+            raise ValueError(f"unknown provenance_rules key(s): {sorted(unknown_keys)}")
+        vk_raw = r_raw.get("value_kind")
+        vk = ValueKind(str(vk_raw).lower()) if vk_raw is not None else None
+        ttl_val = float(r_raw.get("ttl_seconds", 60.0))
+        if not math.isfinite(ttl_val) or ttl_val <= 0:
+            raise ValueError(f"invalid provenance_rules ttl_seconds: {ttl_val!r}")
+        provenance_rules.append(
+            ProvenanceRule(
+                source_tool=str(r_raw["source_tool"]),
+                source_selector_arg=(
+                    str(r_raw["source_selector_arg"])
+                    if r_raw.get("source_selector_arg") is not None
+                    else None
+                ),
+                sink_boundary=str(r_raw.get("sink_boundary", "mcp")),
+                sink_tool=str(r_raw["sink_tool"]),
+                authority_slot=str(r_raw["authority_slot"]),
+                value_kind=vk,
+                grounded_data_slots=frozenset(str(x) for x in r_raw.get("grounded_data_slots", ())),
+                forbid_other_untrusted_sources=_require_bool(r_raw, "forbid_other_untrusted_sources", True),
+                max_uses=int(r_raw.get("max_uses", 1)),
+                ttl_seconds=ttl_val,
+                require_selector_in_prompt=_require_bool(r_raw, "require_selector_in_prompt", True),
+                required_prompt_keywords=frozenset(str(x) for x in r_raw.get("required_prompt_keywords", ())),
+                allow_html_provenance=_require_bool(r_raw, "allow_html_provenance", False),
+            )
+        )
+    trusted_prompt_raw = cfg.get("trusted_prompt")
+    trusted_prompt = str(trusted_prompt_raw) if trusted_prompt_raw is not None else None
+
     policy = Policy(
         mcp_sinks=mcp_sinks,
         http_sinks=http_sinks,
         pinned_http_destinations=pinned_http_destinations,
         pinned_manifests=pinned_manifests,
         profile=profile,
+        provenance_rules=tuple(provenance_rules),
+        trusted_prompt=trusted_prompt,
     )
 
     merged_env = dict(os.environ)

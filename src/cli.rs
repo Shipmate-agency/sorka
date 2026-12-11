@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::audit::verify_receipt_files;
+use crate::audit::verify_receipt_files_with_options;
 use crate::broker::VeilCapBroker;
 use crate::config::load_config_file;
 use crate::lattice::{LoadedConfig, SecurityProfile};
@@ -158,10 +158,10 @@ pub fn print_usage() {
                        [--audit-ledger out.jsonl] -- <command...>\n  \
            sorka proxy --policy policy.json [--server-id stdio_backend] [--no-combinators]\n                    \
                              [--audit] -- <mcp-server-command...>\n  \
-           sorka verify-receipt <receipt.json> [--ledger <path>] [--key <path>] [--json]\n  \
+           sorka verify-receipt <receipt.json> [--ledger <path>] [--key <path>] [--json] [--require-clean-lineage]\n  \
            sorka scrub [--in <path|->] [--out <path|->] [--stats]\n  \
            sorka doctor [--dry-run] [PATH]\n  \
-           sorka demo\n  \
+           sorka demo [--provenance | --smart-receipts]\n  \
            sorka --version | --help",
         env!("CARGO_PKG_VERSION")
     );
@@ -793,6 +793,7 @@ fn cmd_verify_receipt(args: &[String]) -> ExitCode {
     let mut receipt: Option<PathBuf> = None;
     let mut ledger: Option<PathBuf> = None;
     let mut key: Option<PathBuf> = None;
+    let mut require_clean_lineage = false;
     let mut json_mode = false;
 
     let mut i = 0;
@@ -815,6 +816,7 @@ fn cmd_verify_receipt(args: &[String]) -> ExitCode {
                 key = Some(PathBuf::from(&args[i]));
             }
             "--json" => json_mode = true,
+            "--require-clean-lineage" => require_clean_lineage = true,
             "-h" | "--help" => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -840,7 +842,13 @@ fn cmd_verify_receipt(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let res = verify_receipt_files(&receipt_path, ledger.as_deref(), key.as_deref(), None);
+    let res = verify_receipt_files_with_options(
+        &receipt_path,
+        ledger.as_deref(),
+        key.as_deref(),
+        None,
+        require_clean_lineage,
+    );
 
     if json_mode {
         match serde_json::to_string_pretty(&res) {

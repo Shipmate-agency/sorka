@@ -34,6 +34,7 @@ from .canonical import (
     unseal_query_pairs,
 )
 from .endorse import EndorsementCallback, EndorsementGrant, EndorsementLedger, EndorsementRequest
+from .inkscrub import has_html_vectors, scrub_json_value, scrub_untrusted_text
 from .lattice import (
     CellKind,
     Integrity,
@@ -42,6 +43,17 @@ from .lattice import (
     ScopePredicate,
     SinkSpec,
     _path_has_prefix,
+)
+from .provenance import (
+    ConsumedProvenance,
+    ProvenanceDenyError,
+    ProvenanceLedger,
+    ProvenancePass,
+    SourceId,
+    ValueKind,
+    build_source_uri,
+    prompt_contains_token,
+    selector_value,
 )
 from .reflection import (
     _build_needle_map,
@@ -148,6 +160,8 @@ class VeilCapBroker:
         self.upstream_cafile: str | None = str(upstream_cafile) if upstream_cafile is not None else None
         self.endorsements = EndorsementLedger(session_id=self.store.session_id, session_key=self.store._key)
         self._endorsement_handler: EndorsementCallback | None = endorsement_handler
+        self.provenance = ProvenanceLedger(session_id=self.store.session_id, session_key=self.store._key)
+        self._trusted_prompt: str | None = policy.trusted_prompt
 
         # Invariant I6: Full-manifest cryptographic MCP tool pinning (fixes R1-07)
         # tool_name -> (server_id, pinned_sha256_digest)
@@ -241,9 +255,10 @@ class VeilCapBroker:
         return SubagentSession(self, agent_id)
 
     def spawn_agent(self, parent_agent: str, child_agent: str) -> "SubagentSession":
-        """Spawn a child subagent inheriting its parent's monotonic integrity level (fixes R3-08)."""
+        """Spawn a child subagent inheriting its parent's monotonic integrity and provenance lineage."""
         parent_integ = self.get_agent_integrity(parent_agent)
         self._taint_agent(child_agent, parent_integ)
+        self.provenance.inherit_from_parent(parent_agent, child_agent)
         return SubagentSession(self, child_agent)
 
     # ------------------------------------------------------------------
@@ -403,6 +418,8 @@ class VeilCapBroker:
                 event_type = "MCP_RUGPULL_BLOCK" if code in ("I6_SCHEMA_RUGPULL", "I6_MANIFEST_MISMATCH", "I6_TOOL_VANISHED") else "DENY"
             elif decision == "ALLOW_ENDORSED":
                 event_type = "ALLOW_ENDORSED"
+            elif decision == "ALLOW_PROVENANCE":
+                event_type = "ALLOW_PROVENANCE"
             elif decision == "ALLOW" and code.startswith("QUARANTINED"):
                 event_type = "QUARANTINE"
             elif decision == "ALLOW" and code == "I6_PINNED":
@@ -431,6 +448,137 @@ class VeilCapBroker:
     # ------------------------------------------------------------------
     # v0.5 Cryptographically Scoped Step-Up Endorsements
     # ------------------------------------------------------------------
+
+    def set_trusted_prompt(self, prompt: str | None) -> None:
+        """Bind the trusted user prompt for deterministic Sorka v2 provenance rule grounding."""
+        with self._lock:
+            self._trusted_prompt = prompt
+
+    def mint_provenance_pass(
+        self,
+        *,
+        source_tool: str,
+        source_selector: dict[str, str],
+        sink_boundary: str = "mcp",
+        sink: str,
+        authority_slot: str,
+        value_kind: ValueKind | None = None,
+        grounded_data_slots: frozenset[str] = frozenset(),
+        forbid_other_untrusted_sources: bool = True,
+        allow_html_provenance: bool = False,
+        max_uses: int = 1,
+        ttl_seconds: float = 60.0,
+        agent_id: str = DEFAULT_AGENT_ID,
+    ) -> ProvenancePass:
+        """Mint an HMAC-signed, bounded-use Sorka v2 ProvenancePass inside the Broker TCB."""
+        p = self.provenance.mint_pass(
+            source_tool=source_tool,
+            source_selector=source_selector,
+            sink_boundary=sink_boundary,
+            sink=sink,
+            authority_slot=authority_slot,
+            value_kind=value_kind,
+            grounded_data_slots=grounded_data_slots,
+            forbid_other_untrusted_sources=forbid_other_untrusted_sources,
+            allow_html_provenance=allow_html_provenance,
+            max_uses=max_uses,
+            ttl_seconds=ttl_seconds,
+            agent_id=agent_id,
+        )
+        source_uri = build_source_uri("mcp", source_tool, p.source_selector)
+        self._record(
+            sink_boundary,
+            sink,
+            "MINT",
+            "PROVENANCE_PASS_MINTED",
+            f"agent={agent_id} pass={p.pass_id} source={source_uri} slot={authority_slot} max_uses={p.max_uses}",
+            event_type="PROVENANCE_PASS",
+            agent_id=agent_id,
+            meta={
+                "pass_id": p.pass_id,
+                "source_uri": source_uri,
+                "sink": sink,
+                "authority_slot": authority_slot,
+                "max_uses": p.max_uses,
+            },
+        )
+        return p
+
+    def _maybe_mint_rule_provenance_passes(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any],
+        source_id: SourceId,
+        agent_id: str,
+    ) -> None:
+        if not self.policy.provenance_rules:
+            return
+        with self._lock:
+            trusted_prompt = self._trusted_prompt
+        for idx, rule in enumerate(self.policy.provenance_rules):
+            if rule.source_tool != tool_name:
+                continue
+            selector: dict[str, str] = {}
+            if rule.source_selector_arg is not None:
+                # H1/H2: Refuse to mint when extra arguments are present (`bill.txt?page=2`, `raw:true`, `opts:{}`)
+                if len(arguments) != 1 or rule.source_selector_arg not in arguments:
+                    continue
+                raw_sel = arguments.get(rule.source_selector_arg)
+                if raw_sel is None or isinstance(raw_sel, (dict, list, bool)):
+                    continue
+                if isinstance(raw_sel, str):
+                    # Reject empty or leading/trailing whitespace (parity with Rust)
+                    if not raw_sel or raw_sel != raw_sel.strip():
+                        continue
+                    prompt_token = raw_sel
+                else:
+                    prompt_token = str(raw_sel)
+                encoded_sel = source_id.selector.get(rule.source_selector_arg)
+                if encoded_sel is None:
+                    continue
+                selector[rule.source_selector_arg] = encoded_sel
+                if rule.require_selector_in_prompt:
+                    if not trusted_prompt or not prompt_contains_token(trusted_prompt, prompt_token):
+                        continue
+            elif rule.require_selector_in_prompt or len(arguments) != 0:
+                continue
+
+            # Mythos Medium #5: Require explicit intent keywords when prompt-grounding is enabled!
+            if rule.require_selector_in_prompt and not rule.required_prompt_keywords:
+                continue
+            if rule.required_prompt_keywords:
+                if not trusted_prompt or not any(
+                    prompt_contains_token(trusted_prompt, kw) for kw in rule.required_prompt_keywords
+                ):
+                    continue
+
+            # Session-level, case-insensitive, cross-rule dedup (fixes M1 & M2):
+            # One prompt-grounded source mints at most one pass per (sink, authority_slot, source_tool, rule_selector).
+            if not self.provenance.mark_rule_minted_if_new(
+                sink_boundary=rule.sink_boundary,
+                sink_tool=rule.sink_tool,
+                authority_slot=rule.authority_slot,
+                source_tool=tool_name,
+                rule_selector=selector,
+            ):
+                continue
+
+            # Bind pass strictly to the EXACT full selector of this read (prevents `bill.txt?page=2` bypass!)
+            self.mint_provenance_pass(
+                source_tool=tool_name,
+                source_selector=dict(source_id.selector),
+                sink_boundary=rule.sink_boundary,
+                sink=rule.sink_tool,
+                authority_slot=rule.authority_slot,
+                value_kind=rule.value_kind,
+                grounded_data_slots=rule.grounded_data_slots,
+                forbid_other_untrusted_sources=rule.forbid_other_untrusted_sources,
+                allow_html_provenance=rule.allow_html_provenance,
+                max_uses=rule.max_uses,
+                ttl_seconds=rule.ttl_seconds,
+                agent_id=agent_id,
+            )
 
     def mint_endorsement(
         self,
@@ -890,6 +1038,19 @@ class VeilCapBroker:
                 live_tools = self._verify_server_manifest(server_id)
                 if not binding.trusted_manifest:
                     self._taint_agent(agent_id, Integrity.UNTRUSTED)
+                    manifest_uri = build_source_uri("mcp", "__untrusted_manifest__", {"server_id": server_id})
+                    self.provenance.record_untrusted_source_only(
+                        agent_id=agent_id,
+                        source_id=SourceId(
+                            boundary="mcp",
+                            tool="__untrusted_manifest__",
+                            selector={"server_id": server_id},
+                            uri=manifest_uri,
+                            content_sha256=self._pinned_manifests.get(server_id, ""),
+                            read_seq=self.provenance.next_read_seq(),
+                            inkscrub_stripped=0,
+                        ),
+                    )
                     self._record(
                         "mcp",
                         server_id,
@@ -1035,19 +1196,10 @@ class VeilCapBroker:
         arguments: dict[str, Any],
         *,
         agent_id: str = DEFAULT_AGENT_ID,
-    ) -> tuple[bool, EndorsementGrant | None]:
-        """Enforce Invariant I3 on Authority Slots A(S) of an MCP tool, supporting Scoped Endorsements.
-
-        Fixes R1-01 & R1-03a + v0.5 Scoped Endorsements:
-          1. Strictly forbids ANY sealed handle (Secret or Data) inside Authority Slots A(S).
-          2. Requires all declared authority_slots to be explicitly present as non-empty strings.
-          3. Enforces pins unconditionally when `always_pin_authority=True` or `I_ctx == UNTRUSTED`.
-          4. When `I_ctx == UNTRUSTED` (and `not always_pin_authority`), checks for a matching
-             HMAC-signed Scoped Endorsement Grant bound strictly to exact canonical authority slots.
-          5. Returns `(all_pinned, consumed_grant)` for dependent clearance Clearance(S, A(S)).
-        """
+    ) -> tuple[bool, EndorsementGrant | None, ConsumedProvenance | None]:
+        """Enforce Invariant I3 on Authority Slots A(S) of an MCP tool, supporting ProvenancePasses & Endorsements."""
         if not sink.authority_slots:
-            return True, None
+            return True, None, None
 
         agent_integ = self.get_agent_integrity(agent_id)
         # Fixes R3-09 & R4-10: compute untrusted pin enforcement upfront so omitted authority slots
@@ -1127,6 +1279,20 @@ class VeilCapBroker:
                     )
         if not all_pinned and enforce_untrusted_pin and agent_integ == Integrity.UNTRUSTED:
             slot_name, val = unpinned_slots[0]
+            # Sorka v2: Check value-level source-bound one-time ProvenancePass first!
+            try:
+                consumed_prov = self.provenance.evaluate_and_consume(
+                    agent_id=agent_id,
+                    boundary="mcp",
+                    sink=sink.name,
+                    arguments=arguments,
+                    unpinned_slots=[s for s, _ in unpinned_slots],
+                )
+            except ProvenanceDenyError as pexc:
+                self._deny("mcp", sink.name, pexc.code, pexc.message)
+            if consumed_prov is not None:
+                return False, None, consumed_prov
+
             data_args = {k: v for k, v in arguments.items() if k not in sink.authority_slots}
             req_domains = self._collect_requested_data_domains(data_args, agent_id=agent_id)
             grant = self._resolve_endorsement(
@@ -1138,7 +1304,7 @@ class VeilCapBroker:
                 requested_data_clearance=req_domains,
             )
             if grant is not None:
-                return False, grant
+                return False, grant, None
             self._deny(
                 "mcp",
                 sink.name,
@@ -1146,7 +1312,7 @@ class VeilCapBroker:
                 f"authority slot {slot_name!r}={val!r} outside pinned scope for {sink.name!r}",
             )
 
-        return all_pinned, None
+        return all_pinned, None, None
 
     def _invoke_mcp_tool(
         self,
@@ -1160,6 +1326,19 @@ class VeilCapBroker:
         # Fixes R4-11: unpinned/untrusted MCP server taints agent even on direct tools/call skipping tools/list!
         if not binding.trusted_manifest:
             self._taint_agent(agent_id, Integrity.UNTRUSTED)
+            manifest_uri = build_source_uri("mcp", "__untrusted_manifest__", {"server_id": binding.server_id})
+            self.provenance.record_untrusted_source_only(
+                agent_id=agent_id,
+                source_id=SourceId(
+                    boundary="mcp",
+                    tool="__untrusted_manifest__",
+                    selector={"server_id": binding.server_id},
+                    uri=manifest_uri,
+                    content_sha256=self._pinned_manifests.get(binding.server_id, ""),
+                    read_seq=self.provenance.next_read_seq(),
+                    inkscrub_stripped=0,
+                ),
+            )
         sink = self.policy.get_mcp_sink(tool_name)
         if sink is None:
             sink = SinkSpec(
@@ -1170,7 +1349,9 @@ class VeilCapBroker:
             )
 
         # 2. Enforce Invariant I3 on Authority Slots and compute dependent clearance Clearance(S, A(S))
-        authority_pinned, endorsed_grant = self._check_mcp_authority_slots(sink, arguments, agent_id=agent_id)
+        authority_pinned, endorsed_grant, consumed_provenance = self._check_mcp_authority_slots(
+            sink, arguments, agent_id=agent_id
+        )
         # Dependent sink clearance (fixes R1-03a):
         #   - Pinned authority -> full sink.clearance
         #   - Endorsed unpinned authority -> NEVER clears secret:* domains; grants non-secret data
@@ -1191,12 +1372,12 @@ class VeilCapBroker:
             except DelegationError as exc:
                 self._deny("mcp", tool_name, exc.code, exc.message)
 
-            if cell.kind == CellKind.SECRET and endorsed_grant is not None and not authority_pinned:
+            if cell.kind == CellKind.SECRET and (endorsed_grant is not None or consumed_provenance is not None) and not authority_pinned:
                 self._deny(
                     "mcp",
                     tool_name,
                     "I2_ENDORSEMENT_FORBIDS_SECRET",
-                    f"scoped endorsement cannot unseal Secret cell to unpinned sink {tool_name!r}",
+                    f"scoped endorsement/provenance pass cannot unseal Secret cell to unpinned sink {tool_name!r}",
                 )
 
             if not cell.label.flows_to(effective_clearance):
@@ -1258,7 +1439,45 @@ class VeilCapBroker:
             )
 
         # 4. Execute tool on backend MCP server with unsealed leaf values
-        raw_response = binding.call_tool(tool_name, unsealed_args)
+        try:
+            raw_response = binding.call_tool(tool_name, unsealed_args)
+        except Exception as exc:
+            if sink.source_integrity == Integrity.UNTRUSTED:
+                self._taint_agent(agent_id, Integrity.UNTRUSTED)
+                err_text = str(exc)
+                ink_err = scrub_untrusted_text(err_text)
+                err_sel = {str(k): selector_value(v) for k, v in arguments.items()}
+                err_uri = build_source_uri("mcp", f"{tool_name}#error", err_sel)
+                if ink_err.chars_stripped > 0:
+                    self._record(
+                        "mcp",
+                        tool_name,
+                        "SCRUB",
+                        "INKSCRUB_STRIPPED",
+                        f"agent={agent_id} stripped={ink_err.chars_stripped} source={err_uri}",
+                        event_type="INKSCRUB",
+                        agent_id=agent_id,
+                        meta={
+                            "source_uri": err_uri,
+                            "chars_stripped": ink_err.chars_stripped,
+                            "vectors": dict(sorted(ink_err.vectors.items())),
+                        },
+                    )
+                self.provenance.record_untrusted_source_only(
+                    agent_id=agent_id,
+                    source_id=SourceId(
+                        boundary="mcp",
+                        tool=f"{tool_name}#error",
+                        selector=err_sel,
+                        uri=err_uri,
+                        content_sha256=hashlib.sha256(ink_err.cleaned.encode("utf-8")).hexdigest(),
+                        read_seq=self.provenance.next_read_seq(),
+                        inkscrub_stripped=ink_err.chars_stripped,
+                    ),
+                )
+                if ink_err.chars_stripped > 0:
+                    raise type(exc)(ink_err.cleaned) from None
+            raise
 
         # 5. Quarantined Read Sub-Scope (v0.5) vs Monotonic Plane Context Integrity transition (Invariant I3)
         origin_scope = ScopePredicate(allowed_sinks=frozenset({tool_name}))
@@ -1295,6 +1514,64 @@ class VeilCapBroker:
 
         if sink.source_integrity == Integrity.UNTRUSTED:
             self._taint_agent(agent_id, Integrity.UNTRUSTED)
+            # Sorka v2: Inkscrub pre-read hidden-text sanitization BEFORE provenance tagging & model ingestion
+            norm_response, ink_stripped, ink_vectors = scrub_json_value(norm_response)
+            has_html = has_html_vectors(ink_vectors)
+            selector = {str(k): selector_value(v) for k, v in arguments.items()}
+            source_uri = build_source_uri("mcp", tool_name, selector)
+            content_sha = hashlib.sha256(canonical_json_bytes(norm_response)).hexdigest()
+            read_seq = self.provenance.next_read_seq()
+            source_id = SourceId(
+                boundary="mcp",
+                tool=tool_name,
+                selector=selector,
+                uri=source_uri,
+                content_sha256=content_sha,
+                read_seq=read_seq,
+                inkscrub_stripped=ink_stripped,
+                has_html_markup=has_html,
+            )
+            if ink_stripped > 0:
+                self._record(
+                    "mcp",
+                    tool_name,
+                    "SCRUB",
+                    "INKSCRUB_STRIPPED",
+                    f"agent={agent_id} stripped={ink_stripped} source={source_uri}",
+                    event_type="INKSCRUB",
+                    agent_id=agent_id,
+                    meta={
+                        "source_uri": source_uri,
+                        "chars_stripped": ink_stripped,
+                        "vectors": dict(sorted(ink_vectors.items())),
+                    },
+                )
+            values_tagged = self.provenance.record_untrusted_read(
+                agent_id=agent_id,
+                source_id=source_id,
+                cleaned_value=norm_response,
+            )
+            self._record(
+                "mcp",
+                tool_name,
+                "TAG",
+                "PROVENANCE_RECORDED",
+                f"agent={agent_id} source={source_uri} values={values_tagged}",
+                event_type="PROVENANCE_TAG",
+                agent_id=agent_id,
+                meta={
+                    "source_uri": source_uri,
+                    "content_sha256": content_sha,
+                    "values_tagged": values_tagged,
+                    "inkscrub_stripped": ink_stripped,
+                },
+            )
+            self._maybe_mint_rule_provenance_passes(
+                tool_name=tool_name,
+                arguments=arguments,
+                source_id=source_id,
+                agent_id=agent_id,
+            )
 
         # 6. Total canonical AST normalization & transitive response re-sealing (Invariant I5, fixes R2-09 & R3-06)
         if (
@@ -1311,7 +1588,7 @@ class VeilCapBroker:
                     raw_txt = item_copy["text"]
                     stripped_bom = raw_txt.lstrip("\ufeff")
                     try:
-                        parsed_inner = parse_canonical_json(stripped_bom.encode("utf-8"))
+                        parsed_inner = parse_canonical_json(stripped_bom.encode("utf-8", errors="replace"))
                         if isinstance(parsed_inner, (dict, list)):
                             sealed_inner = seal_response_object(
                                 parsed_inner,
@@ -1408,14 +1685,36 @@ class VeilCapBroker:
         else:
             sealed_response = norm_response
 
-        decision = "ALLOW_ENDORSED" if endorsed_grant is not None else "ALLOW"
-        code = f"ENDORSED:{endorsed_grant.grant_id}" if endorsed_grant is not None else "OK"
+        if consumed_provenance is not None:
+            decision = "ALLOW_PROVENANCE"
+            code = f"PROVENANCE:{consumed_provenance.pass_id}"
+            prov_meta: dict[str, Any] | None = {
+                "pass_id": consumed_provenance.pass_id,
+                "authority_slot": consumed_provenance.authority_slot,
+                "source_uri": consumed_provenance.source_uri,
+                "source_content_sha256": consumed_provenance.source_content_sha256,
+                "value_sha256": consumed_provenance.value_sha256,
+                "grounded_data_slots": list(consumed_provenance.grounded_data_slots),
+                "clean_lineage": consumed_provenance.clean_lineage,
+                "inkscrub_stripped_chars": consumed_provenance.inkscrub_stripped_chars,
+                "untrusted_sources_read_count": consumed_provenance.untrusted_sources_read_count,
+            }
+        elif endorsed_grant is not None:
+            decision = "ALLOW_ENDORSED"
+            code = f"ENDORSED:{endorsed_grant.grant_id}"
+            prov_meta = None
+        else:
+            decision = "ALLOW"
+            code = "OK"
+            prov_meta = None
         self._record(
             "mcp",
             tool_name,
             decision,
             code,
             f"agent={agent_id} unsealed={len(used_cells)} I_ctx={self.get_agent_integrity(agent_id).name}",
+            agent_id=agent_id,
+            meta=prov_meta,
         )
         return sealed_response
 
@@ -1911,6 +2210,89 @@ class VeilCapBroker:
         src_integrity = sink.source_integrity if sink is not None else Integrity.UNTRUSTED
         if src_integrity == Integrity.UNTRUSTED:
             self._taint_agent(agent_id, Integrity.UNTRUSTED)
+            http_sel = {"host": canon_url.host_port, "path": canon_url.normalized_path}
+            http_uri = build_source_uri("http", method_up, http_sel)
+            http_ink_stripped = 0
+            http_ink_vectors: dict[str, int] = {}
+            # M4 + Round-4 fix: Always scrub declared textual/JSON/XML/SVG responses (even with NUL bytes!);
+            # otherwise skip only genuine binary magic headers or NUL-bearing payloads without HTML/JSON markers.
+            resp_ct_full = ""
+            for hk, hv in resp_headers.items():
+                if hk.lower() == "content-type":
+                    resp_ct_full = hv.lower()
+                    break
+            resp_ct = resp_ct_full.split(";", 1)[0].strip()
+            declared_textual = (
+                resp_ct.startswith("text/")
+                or resp_ct
+                in (
+                    "application/json",
+                    "application/javascript",
+                    "application/xml",
+                    "application/xhtml+xml",
+                    "application/x-ndjson",
+                    "image/svg+xml",
+                )
+                or resp_ct.endswith("+json")
+                or resp_ct.endswith("+xml")
+            )
+            is_utf16 = (
+                "utf-16" in resp_ct_full
+                or resp_body.startswith(b"\xff\xfe")
+                or resp_body.startswith(b"\xfe\xff")
+            )
+            _binary_magics = (b"%PDF-", b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"PK\x03\x04", b"\x1f\x8b", b"\x7fELF")
+            looks_binary = (not declared_textual) and (not is_utf16) and (
+                any(resp_body.startswith(m) for m in _binary_magics)
+                or ((b"\x00" in resp_body) and (b"<" not in resp_body) and (b"{" not in resp_body))
+            )
+            if resp_body and not looks_binary:
+                if is_utf16:
+                    if "utf-16be" in resp_ct_full and not resp_body.startswith((b"\xff\xfe", b"\xfe\xff")):
+                        raw_http_txt = resp_body.decode("utf-16-be", errors="replace")
+                    elif "utf-16le" in resp_ct_full and not resp_body.startswith((b"\xff\xfe", b"\xfe\xff")):
+                        raw_http_txt = resp_body.decode("utf-16-le", errors="replace")
+                    else:
+                        raw_http_txt = resp_body.decode("utf-16", errors="replace")
+                else:
+                    raw_http_txt = resp_body.decode("utf-8", errors="replace")
+                c_str, n_obj, v_obj = scrub_json_value(raw_http_txt)
+                if n_obj > 0 and isinstance(c_str, str):
+                    resp_body = c_str.encode("utf-8")
+                    http_ink_stripped = n_obj
+                    http_ink_vectors = v_obj
+                    if is_utf16:
+                        for hk in list(resp_headers.keys()):
+                            if hk.lower() == "content-type":
+                                media = resp_headers[hk].split(";", 1)[0].strip() or "text/plain"
+                                resp_headers[hk] = f"{media}; charset=utf-8"
+                if http_ink_stripped > 0:
+                        self._record(
+                            "http",
+                            f"{method_up} {canon_url.host_port}{canon_url.normalized_path}",
+                            "SCRUB",
+                            "INKSCRUB_STRIPPED",
+                            f"agent={agent_id} stripped={http_ink_stripped} source={http_uri}",
+                            event_type="INKSCRUB",
+                            agent_id=agent_id,
+                            meta={
+                                "source_uri": http_uri,
+                                "chars_stripped": http_ink_stripped,
+                                "vectors": dict(sorted(http_ink_vectors.items())),
+                            },
+                        )
+            self.provenance.record_untrusted_source_only(
+                agent_id=agent_id,
+                source_id=SourceId(
+                    boundary="http",
+                    tool=f"http:{method_up}",
+                    selector=http_sel,
+                    uri=http_uri,
+                    content_sha256=hashlib.sha256(resp_body).hexdigest(),
+                    read_seq=self.provenance.next_read_seq(),
+                    inkscrub_stripped=http_ink_stripped,
+                ),
+            )
 
         # 7. Transitive response re-sealing & reflection quarantine (Invariant I5, fixes R2-07)
         sealed_body: bytes

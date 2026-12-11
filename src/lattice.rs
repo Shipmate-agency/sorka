@@ -861,9 +861,13 @@ pub fn default_global_sensitive_keys() -> BTreeSet<String> {
     .collect()
 }
 
+pub use crate::provenance::ProvenanceRule;
+
 /// Session-wide VeilCap policy covering MCP tools and HTTP origins.
 #[derive(Debug, Clone)]
 pub struct Policy {
+    pub provenance_rules: Vec<ProvenanceRule>,
+    pub trusted_prompt: Option<String>,
     pub mcp_sinks: BTreeMap<String, SinkSpec>,
     pub http_sinks: BTreeMap<String, SinkSpec>,
     pub pinned_http_destinations: BTreeMap<String, Vec<String>>,
@@ -876,6 +880,8 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            provenance_rules: Vec::new(),
+            trusted_prompt: None,
             mcp_sinks: BTreeMap::new(),
             http_sinks: BTreeMap::new(),
             pinned_http_destinations: BTreeMap::new(),

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from .provenance import ProvenanceRule
 
 
 class Integrity(IntEnum):
@@ -439,6 +442,9 @@ class Policy:
     reflection_min_chunk: int = 8
     # Execution profile: SecurityProfile.STRICT (full dual-lattice) or SecurityProfile.SECRETS_ONLY
     profile: SecurityProfile = SecurityProfile.STRICT
+    # Sorka v2: Declarative value-level provenance bridge rules & optional trusted user prompt
+    provenance_rules: tuple["ProvenanceRule", ...] = ()
+    trusted_prompt: str | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.profile, str) and not isinstance(self.profile, SecurityProfile):

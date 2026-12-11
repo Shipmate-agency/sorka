@@ -34,7 +34,7 @@ from typing import Any, Callable
 from .canonical import CanonicalParseError, canonical_json_bytes, parse_canonical_json
 
 GENESIS_HASH = "0" * 64
-RECEIPT_VERSION = "1.0"
+RECEIPT_VERSION = "2.0"
 _AUDIT_SIG_DOMAIN = b"veilcap:audit:v1:"
 _RECEIPT_SIG_DOMAIN = b"veilcap:receipt:v1:"
 _KEY_ID_DOMAIN = b"veilcap:keyid:v1:"
@@ -60,7 +60,7 @@ _REQUIRED_RECORD_FIELDS = frozenset(
     }
 )
 
-_REQUIRED_RECEIPT_FIELDS = frozenset(
+_REQUIRED_RECEIPT_FIELDS_V1 = frozenset(
     {
         "veilcap_receipt_version",
         "session_id",
@@ -73,7 +73,9 @@ _REQUIRED_RECEIPT_FIELDS = frozenset(
     }
 )
 
-_REQUIRED_SUMMARY_FIELDS = frozenset(
+_REQUIRED_RECEIPT_FIELDS_V2 = _REQUIRED_RECEIPT_FIELDS_V1 | frozenset({"provenance_attestations"})
+
+_REQUIRED_SUMMARY_FIELDS_V1 = frozenset(
     {
         "secrets_sealed",
         "data_cells_sealed",
@@ -93,6 +95,18 @@ _REQUIRED_SUMMARY_FIELDS = frozenset(
         "ledger_sha256",
     }
 )
+
+_V2_SUMMARY_EXTRA_FIELDS = frozenset(
+    {
+        "provenance_sources_tagged",
+        "provenance_passes_minted",
+        "provenance_passes_consumed",
+        "inkscrub_events",
+        "inkscrub_chars_stripped",
+    }
+)
+
+_REQUIRED_SUMMARY_FIELDS_V2 = _REQUIRED_SUMMARY_FIELDS_V1 | _V2_SUMMARY_EXTRA_FIELDS
 
 
 def compute_key_id(signing_key: bytes) -> str:
@@ -341,6 +355,11 @@ class AuditLedger:
                 "delegations": counts["delegations"],
                 "revocations": counts["revocations"],
                 "mcp_manifests_verified": counts["mcp_manifests_verified"],
+                "provenance_sources_tagged": counts["provenance_sources_tagged"],
+                "provenance_passes_minted": counts["provenance_passes_minted"],
+                "provenance_passes_consumed": counts["provenance_passes_consumed"],
+                "inkscrub_events": counts["inkscrub_events"],
+                "inkscrub_chars_stripped": counts["inkscrub_chars_stripped"],
                 "final_context_integrity": eff_integrity,
                 "ledger_event_count": len(self._records),
                 "ledger_head_hash": self._head_hash,
@@ -354,6 +373,7 @@ class AuditLedger:
                 "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "key_id": self.key_id,
                 "summary": summary,
+                "provenance_attestations": counts["provenance_attestations"],
             }
             receipt_hash = hashlib.sha256(canonical_json_bytes(body)).hexdigest()
             sig = _sign_digest(self._signing_key, _RECEIPT_SIG_DOMAIN, receipt_hash)
@@ -408,6 +428,12 @@ def _aggregate_ledger_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
     delegations = 0
     revocations = 0
     mcp_manifests_verified: dict[str, str] = {}
+    provenance_sources_tagged = 0
+    provenance_passes_minted = 0
+    provenance_passes_consumed = 0
+    inkscrub_events = 0
+    inkscrub_chars_stripped = 0
+    provenance_attestations: list[dict[str, Any]] = []
 
     for rec in records:
         etype = str(rec.get("event_type", ""))
@@ -425,6 +451,28 @@ def _aggregate_ledger_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
         elif etype in ("DENY", "MCP_RUGPULL_BLOCK") or decision == "DENY":
             attacks_blocked += 1
             blocked_by_code[code] = blocked_by_code.get(code, 0) + 1
+        elif etype == "ALLOW_PROVENANCE":
+            allows += 1
+            provenance_passes_consumed += 1
+            raw_slots = meta.get("grounded_data_slots")
+            g_slots = sorted(str(x) for x in raw_slots) if isinstance(raw_slots, list) else []
+            provenance_attestations.append(
+                {
+                    "seq": int(rec.get("seq", 0)),
+                    "record_hash": str(rec.get("record_hash", "")),
+                    "agent_id": str(rec.get("agent_id", "root")),
+                    "sink": str(rec.get("target", "")),
+                    "authority_slot": str(meta.get("authority_slot", "")),
+                    "pass_id": str(meta.get("pass_id", "")),
+                    "source_uri": str(meta.get("source_uri", "")),
+                    "source_content_sha256": str(meta.get("source_content_sha256", "")),
+                    "value_sha256": str(meta.get("value_sha256", "")),
+                    "grounded_data_slots": g_slots,
+                    "clean_lineage": bool(meta.get("clean_lineage", False)),
+                    "inkscrub_stripped_chars": int(meta.get("inkscrub_stripped_chars", 0)),
+                    "untrusted_sources_read_count": int(meta.get("untrusted_sources_read_count", 0)),
+                }
+            )
         elif etype in ("ALLOW", "ALLOW_ENDORSED", "QUARANTINE"):
             allows += 1
         elif etype == "BIBA_TAINT":
@@ -435,6 +483,14 @@ def _aggregate_ledger_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
             delegations += 1
         elif etype == "REVOKE":
             revocations += 1
+        elif etype == "PROVENANCE_TAG":
+            provenance_sources_tagged += 1
+        elif etype == "PROVENANCE_PASS":
+            if code == "PROVENANCE_PASS_MINTED":
+                provenance_passes_minted += 1
+        elif etype == "INKSCRUB":
+            inkscrub_events += 1
+            inkscrub_chars_stripped += int(meta.get("chars_stripped", 0))
         elif etype == "MCP_PIN":
             srv = meta.get("server_id") or rec.get("target")
             digest = meta.get("manifest_sha256")
@@ -453,6 +509,12 @@ def _aggregate_ledger_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
         "delegations": delegations,
         "revocations": revocations,
         "mcp_manifests_verified": dict(sorted(mcp_manifests_verified.items())),
+        "provenance_sources_tagged": provenance_sources_tagged,
+        "provenance_passes_minted": provenance_passes_minted,
+        "provenance_passes_consumed": provenance_passes_consumed,
+        "inkscrub_events": inkscrub_events,
+        "inkscrub_chars_stripped": inkscrub_chars_stripped,
+        "provenance_attestations": provenance_attestations,
     }
 
 
@@ -483,6 +545,27 @@ def render_receipt_html(receipt: dict[str, Any], records: list[dict[str, Any]] |
         f"<tr><td><code>{esc(str(srv))}</code></td><td><code>{esc(str(dig))}</code></td></tr>"
         for srv, dig in sorted(manifests.items())
     ) or "<tr><td colspan='2' class='muted'>No MCP servers attached in this session.</td></tr>"
+
+    attestations = receipt.get("provenance_attestations") or []
+    prov_rows = ""
+    if isinstance(attestations, list) and attestations:
+        prov_rows = "".join(
+            f"<tr><td class='num'>{int(a.get('seq', 0))}</td>"
+            f"<td><code>{esc(str(a.get('sink', '')))}</code>.<code>{esc(str(a.get('authority_slot', '')))}</code></td>"
+            f"<td><code>{esc(str(a.get('source_uri', '')))}</code></td>"
+            f"<td><code>{esc(str(a.get('pass_id', '')))}</code></td>"
+            f"<td><span class='badge {'ok' if a.get('clean_lineage') else 'warn'}'>{'CLEAN' if a.get('clean_lineage') else 'MIXED'}</span></td>"
+            f"<td class='num'>{int(a.get('inkscrub_stripped_chars', 0))}</td></tr>"
+            for a in attestations
+            if isinstance(a, dict)
+        )
+    prov_card = (
+        "<div class='card'><h2>Provenance Attestations (Sorka v2 Smart Receipts)</h2>"
+        "<table><thead><tr><th class='num'>Seq</th><th>Action</th><th>Source URI</th><th>Pass ID</th><th>Lineage</th><th class='num'>Inkscrub Chars</th></tr></thead>"
+        f"<tbody>{prov_rows}</tbody></table></div>"
+        if prov_rows
+        else ""
+    )
 
     recent_rows = ""
     if records:
@@ -590,6 +673,7 @@ def render_receipt_html(receipt: dict[str, Any], records: list[dict[str, Any]] |
       <tbody>{manifest_rows}</tbody>
     </table>
   </div>
+  {prov_card}
   {"<div class='card'><h2>Recent Hash-Chained Ledger Events (Last 25)</h2><table><thead><tr><th class='num'>Seq</th><th>Type</th><th>Decision</th><th>Code</th><th>Target</th><th>Record Hash</th></tr></thead><tbody>" + recent_rows + "</tbody></table></div>" if recent_rows else ""}
 </div>
 </body>
@@ -630,6 +714,7 @@ def verify_receipt_files(
     ledger_path: str | Path | None = None,
     key_path: str | Path | None = None,
     signing_key: bytes | None = None,
+    require_clean_lineage: bool = False,
 ) -> VerificationResult:
     """Deterministically verify a signed compliance receipt and its hash-chained JSONL ledger.
 
@@ -644,6 +729,18 @@ def verify_receipt_files(
     errors: list[str] = []
 
     if signing_key is None:
+        if key_path is None:
+            env_key = os.environ.get("SORKA_VERIFY_KEY_FILE")
+            if env_key:
+                k_path = Path(env_key)
+            elif require_clean_lineage:
+                return VerificationResult(
+                    ok=False,
+                    errors=[
+                        "KEY_TRUST_ANCHOR_REQUIRED: --require-clean-lineage requires an explicit out-of-band "
+                        "signing key (--key or SORKA_VERIFY_KEY_FILE); never trust a sibling key inside an untrusted bundle"
+                    ],
+                )
         if not k_path.is_file():
             return VerificationResult(ok=False, errors=[f"KEY_MISSING: signing key file not found at {k_path}"])
         try:
@@ -664,8 +761,26 @@ def verify_receipt_files(
     if not isinstance(receipt, dict):
         return VerificationResult(ok=False, errors=["RECEIPT_SCHEMA_ERROR: receipt root must be a JSON object"])
 
-    missing_r = _REQUIRED_RECEIPT_FIELDS - set(receipt.keys())
-    extra_r = set(receipt.keys()) - _REQUIRED_RECEIPT_FIELDS
+    version = receipt.get("veilcap_receipt_version")
+    if version == "1.0":
+        if require_clean_lineage:
+            return VerificationResult(
+                ok=False,
+                errors=["PROVENANCE_V2_REQUIRED: --require-clean-lineage requires a v2.0 receipt (got '1.0')"],
+            )
+        req_receipt_fields = _REQUIRED_RECEIPT_FIELDS_V1
+        req_summary_fields = _REQUIRED_SUMMARY_FIELDS_V1
+    elif version == "2.0":
+        req_receipt_fields = _REQUIRED_RECEIPT_FIELDS_V2
+        req_summary_fields = _REQUIRED_SUMMARY_FIELDS_V2
+    else:
+        return VerificationResult(
+            ok=False,
+            errors=[f"RECEIPT_VERSION_UNSUPPORTED: {version!r} (expected '1.0' or '2.0')"],
+        )
+
+    missing_r = req_receipt_fields - set(receipt.keys())
+    extra_r = set(receipt.keys()) - req_receipt_fields
     if missing_r or extra_r:
         return VerificationResult(
             ok=False,
@@ -694,8 +809,8 @@ def verify_receipt_files(
     if not isinstance(summary, dict):
         return VerificationResult(ok=False, errors=errors + ["RECEIPT_SCHEMA_ERROR: summary must be JSON object"])
 
-    missing_s = _REQUIRED_SUMMARY_FIELDS - set(summary.keys())
-    extra_s = set(summary.keys()) - _REQUIRED_SUMMARY_FIELDS
+    missing_s = req_summary_fields - set(summary.keys())
+    extra_s = set(summary.keys()) - req_summary_fields
     if missing_s or extra_s:
         errors.append(f"SUMMARY_SCHEMA_ERROR: missing={sorted(missing_s)} extra={sorted(extra_s)}")
 
@@ -786,7 +901,7 @@ def verify_receipt_files(
         )
 
     recomputed = _aggregate_ledger_stats(records)
-    for field_name in (
+    check_fields: tuple[str, ...] = (
         "secrets_sealed",
         "data_cells_sealed",
         "authorized_unseals",
@@ -798,11 +913,36 @@ def verify_receipt_files(
         "delegations",
         "revocations",
         "mcp_manifests_verified",
-    ):
+    )
+    if version == "2.0":
+        check_fields = check_fields + (
+            "provenance_sources_tagged",
+            "provenance_passes_minted",
+            "provenance_passes_consumed",
+            "inkscrub_events",
+            "inkscrub_chars_stripped",
+        )
+    for field_name in check_fields:
         if summary.get(field_name) != recomputed[field_name]:
             errors.append(
                 f"SUMMARY_{field_name.upper()}_MISMATCH: receipt={summary.get(field_name)!r} != ledger={recomputed[field_name]!r}"
             )
+
+    if version == "2.0":
+        stored_att = receipt.get("provenance_attestations")
+        expected_att = recomputed["provenance_attestations"]
+        if stored_att != expected_att:
+            errors.append(
+                f"PROVENANCE_ATTESTATIONS_MISMATCH: receipt={stored_att!r} != ledger={expected_att!r}"
+            )
+        if require_clean_lineage and isinstance(stored_att, list):
+            for idx_a, att in enumerate(stored_att):
+                if not isinstance(att, dict) or att.get("clean_lineage") is not True:
+                    errors.append(
+                        f"PROVENANCE_LINEAGE_NOT_CLEAN: attestation[{idx_a}] has clean_lineage={att.get('clean_lineage') if isinstance(att, dict) else None!r}"
+                    )
+    elif recomputed["provenance_attestations"]:
+        errors.append("RECEIPT_SCHEMA_ERROR: legacy v1.0 receipt cannot attest provenance events")
 
     # Cross-check monotonic final_context_integrity & plaintext_secret_exposures (R4-04)
     if summary.get("plaintext_secret_exposures") != 0 or type(summary.get("plaintext_secret_exposures")) is not int:

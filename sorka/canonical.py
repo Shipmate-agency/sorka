@@ -63,13 +63,15 @@ def parse_canonical_json(raw: bytes | str) -> Any:
         )
     except CanonicalParseError:
         raise
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise CanonicalParseError(f"malformed JSON: {exc}") from exc
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
     """Deterministic canonical JSON serialization (used for schema pinning & re-serialization)."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
+        "utf-8", errors="replace"
+    )
 
 
 def normalize_to_json_ast(obj: Any) -> Any:

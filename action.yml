@@ -1,0 +1,46 @@
+name: Sorka Doctor & Receipt Gate
+description: Grade workspace configuration and optionally verify a signed receipt offline.
+inputs:
+  path:
+    description: Directory for the read-only configuration scan
+    default: '.'
+  fail-on-grade:
+    description: Fail at or below this grade (none, F, D, C, or B)
+    default: 'D'
+  receipt:
+    description: Receipt JSON to verify with clean lineage
+  ledger:
+    description: Ledger JSONL (defaults to the receipt's companion ledger)
+  key-file:
+    description: Trusted signing key file delivered out of band (defaults to SORKA_VERIFY_KEY_FILE)
+  comment-pr:
+    description: Update the report on pull requests with write permission
+    default: 'true'
+  sorka-bin:
+    description: Path to a trusted preinstalled Sorka executable
+outputs:
+  grade:
+    description: Doctor grade from A through F
+    value: ${{ steps.gate.outputs.grade }}
+  findings:
+    description: Total unwrapped servers, plaintext secrets, missing policy and skipped configs
+    value: ${{ steps.gate.outputs.findings }}
+  receipt-verified:
+    description: True only when the requested receipt verified
+    value: ${{ steps.gate.outputs.receipt-verified }}
+runs:
+  using: composite
+  steps:
+    - id: gate
+      shell: bash
+      env:
+        SORKA_PATH: ${{ inputs.path }}
+        SORKA_FAIL_ON_GRADE: ${{ inputs.fail-on-grade }}
+        SORKA_RECEIPT: ${{ inputs.receipt }}
+        SORKA_LEDGER: ${{ inputs.ledger }}
+        SORKA_KEY_FILE: ${{ inputs.key-file }}
+        SORKA_COMMENT_PR: ${{ inputs.comment-pr }}
+        SORKA_BIN: ${{ inputs.sorka-bin }}
+        SORKA_ACTION_REF: ${{ github.action_ref }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: python3 -I "$GITHUB_ACTION_PATH/scripts/sorka_action.py"

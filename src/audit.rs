@@ -37,7 +37,7 @@ use crate::reflection::b64_phase_needles;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-pub const RECEIPT_VERSION: &str = "1.0";
+pub const RECEIPT_VERSION: &str = "2.0";
 
 const AUDIT_SIG_DOMAIN: &[u8] = b"veilcap:audit:v1:";
 const RECEIPT_SIG_DOMAIN: &[u8] = b"veilcap:receipt:v1:";
@@ -453,7 +453,10 @@ impl AuditLedger {
                 ("kind", Some("sec" | "dat")) => true,
                 ("cell_id" | "child_cell_id", Some(h)) => Self::is_canonical_hex(h, 12),
                 ("commitment", Some(h)) => Self::is_canonical_hex(h, 24),
-                ("manifest_sha256", Some(h)) => Self::is_canonical_hex(h, 64),
+                (
+                    "manifest_sha256" | "content_sha256" | "source_content_sha256" | "value_sha256",
+                    Some(h),
+                ) => Self::is_canonical_hex(h, 64),
                 _ => false,
             };
             if preserve_structural {
@@ -472,6 +475,10 @@ impl AuditLedger {
             "UNSEAL",
             "ALLOW",
             "ALLOW_ENDORSED",
+            "ALLOW_PROVENANCE",
+            "PROVENANCE_TAG",
+            "PROVENANCE_PASS",
+            "INKSCRUB",
             "QUARANTINE",
             "DENY",
             "MCP_RUGPULL_BLOCK",
@@ -613,7 +620,7 @@ impl AuditLedger {
         let ledger_sha256 = sha256_hex(&jsonl_bytes);
         let stats = aggregate_ledger_stats(records);
 
-        let summary = json!({
+        let mut summary = json!({
             "secrets_sealed": stats.secrets_sealed,
             "data_cells_sealed": stats.data_cells_sealed,
             "plaintext_secret_exposures": 0u64,
@@ -638,7 +645,15 @@ impl AuditLedger {
         body.insert("profile".into(), json!(profile));
         body.insert("generated_at_utc".into(), json!(utc_iso8601_now()));
         body.insert("key_id".into(), json!(self.key_id));
+        summary
+            .as_object_mut()
+            .unwrap()
+            .extend(stats.provenance_counts());
         body.insert("summary".into(), summary);
+        body.insert(
+            "provenance_attestations".into(),
+            Value::Array(stats.provenance_attestations),
+        );
 
         let body_val = Value::Object(body.clone());
         let receipt_hash = sha256_hex(&canonical_json_bytes(&body_val)?);
@@ -701,6 +716,11 @@ fn receipt_stem(r_path: &Path) -> String {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LedgerStats {
+    provenance_sources_tagged: u64,
+    provenance_passes_minted: u64,
+    inkscrub_events: u64,
+    inkscrub_chars_stripped: u128,
+    provenance_attestations: Vec<Value>,
     secrets_sealed: u64,
     data_cells_sealed: u64,
     authorized_unseals: u64,
@@ -712,6 +732,32 @@ struct LedgerStats {
     delegations: u64,
     revocations: u64,
     mcp_manifests_verified: BTreeMap<String, String>,
+}
+
+impl LedgerStats {
+    fn provenance_counts(&self) -> [(String, Value); 5] {
+        [
+            (
+                "provenance_sources_tagged".into(),
+                json!(self.provenance_sources_tagged),
+            ),
+            (
+                "provenance_passes_minted".into(),
+                json!(self.provenance_passes_minted),
+            ),
+            (
+                "provenance_passes_consumed".into(),
+                json!(self.provenance_attestations.len()),
+            ),
+            ("inkscrub_events".into(), json!(self.inkscrub_events)),
+            (
+                "inkscrub_chars_stripped".into(),
+                u64::try_from(self.inkscrub_chars_stripped)
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
+            ),
+        ]
+    }
 }
 
 fn aggregate_ledger_stats(records: &[Value]) -> LedgerStats {
@@ -733,6 +779,33 @@ fn aggregate_ledger_stats(records: &[Value]) -> LedgerStats {
                 }
             }
             "UNSEAL" => stats.authorized_unseals += 1,
+            "ALLOW_PROVENANCE" => {
+                stats.allows += 1;
+                let mut att = json!({"seq":rec["seq"],"record_hash":rec["record_hash"],"agent_id":rec["agent_id"],"sink":rec["target"]});
+                for key in [
+                    "authority_slot",
+                    "pass_id",
+                    "source_uri",
+                    "source_content_sha256",
+                    "value_sha256",
+                    "grounded_data_slots",
+                    "clean_lineage",
+                    "inkscrub_stripped_chars",
+                    "untrusted_sources_read_count",
+                ] {
+                    att[key] = rec["meta"][key].clone();
+                }
+                stats.provenance_attestations.push(att);
+            }
+            "PROVENANCE_TAG" => stats.provenance_sources_tagged += 1,
+            "PROVENANCE_PASS" if code == "PROVENANCE_PASS_MINTED" => {
+                stats.provenance_passes_minted += 1
+            }
+            "INKSCRUB" => {
+                stats.inkscrub_events += 1;
+                stats.inkscrub_chars_stripped +=
+                    u128::from(rec["meta"]["chars_stripped"].as_u64().unwrap_or_default());
+            }
             "ALLOW" | "ALLOW_ENDORSED" | "QUARANTINE" => stats.allows += 1,
             "DENY" | "MCP_RUGPULL_BLOCK" => {
                 stats.attacks_blocked += 1;
@@ -842,6 +915,33 @@ pub fn render_receipt_html(receipt: &Value, records: &[Value]) -> String {
         _ => "<tr><td colspan='2' class='muted'>No MCP servers attached in this session.</td></tr>".to_string(),
     };
 
+    let mut provenance_card = String::new();
+    if let Some(rows) = receipt["provenance_attestations"]
+        .as_array()
+        .filter(|r| !r.is_empty())
+    {
+        provenance_card.push_str("<div class='card'><h2>Provenance Attestations</h2><table><thead><tr><th>Agent</th><th>Sink</th><th>Slot</th><th>Pass</th><th>Source</th><th>Value SHA-256</th><th>Clean lineage</th></tr></thead><tbody>");
+        for row in rows {
+            provenance_card.push_str("<tr>");
+            for field in [
+                "agent_id",
+                "sink",
+                "authority_slot",
+                "pass_id",
+                "source_uri",
+                "value_sha256",
+                "clean_lineage",
+            ] {
+                let v = &row[field];
+                provenance_card.push_str(&format!(
+                    "<td>{}</td>",
+                    html_escape(v.as_str().unwrap_or(&v.to_string()))
+                ));
+            }
+            provenance_card.push_str("</tr>");
+        }
+        provenance_card.push_str("</tbody></table></div>");
+    }
     let recent_start = records.len().saturating_sub(25);
     let mut recent_rows = String::new();
     for rec in &records[recent_start..] {
@@ -960,6 +1060,7 @@ pub fn render_receipt_html(receipt: &Value, records: &[Value]) -> String {
       <tbody>{manifest_rows}</tbody>
     </table>
   </div>
+  {provenance_card}
   {recent_card}
 </div>
 </body>
@@ -1015,14 +1116,44 @@ pub fn verify_receipt_files(
     key_path: Option<&Path>,
     signing_key_override: Option<&[u8]>,
 ) -> VerificationResult {
+    verify_receipt_files_with_options(
+        receipt_path,
+        ledger_path,
+        key_path,
+        signing_key_override,
+        false,
+    )
+}
+
+pub fn verify_receipt_files_with_options(
+    receipt_path: impl AsRef<Path>,
+    ledger_path: Option<&Path>,
+    key_path: Option<&Path>,
+    signing_key_override: Option<&[u8]>,
+    require_clean_lineage: bool,
+) -> VerificationResult {
     let r_path = receipt_path.as_ref();
     let stem = receipt_stem(r_path);
     let l_path = ledger_path
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("{stem}.ledger.jsonl")));
-    let k_path = key_path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("{stem}.key")));
+    let k_path = match key_path {
+        Some(p) => PathBuf::from(p),
+        None => match std::env::var_os("SORKA_VERIFY_KEY_FILE") {
+            Some(env_p) if !env_p.is_empty() => PathBuf::from(env_p),
+            _ if require_clean_lineage && signing_key_override.is_none() => {
+                return VerificationResult {
+                    ok: false,
+                    verified_events: 0,
+                    errors: vec![
+                        "KEY_TRUST_ANCHOR_REQUIRED: --require-clean-lineage requires an explicit out-of-band signing key (--key or SORKA_VERIFY_KEY_FILE); never trust a sibling key inside an untrusted bundle".into(),
+                    ],
+                    summary: json!({}),
+                };
+            }
+            _ => PathBuf::from(format!("{stem}.key")),
+        },
+    };
 
     let fail_early = |errs: Vec<String>, summary: Value| VerificationResult {
         ok: false,
@@ -1085,7 +1216,31 @@ pub fn verify_receipt_files(
         );
     };
 
-    let required_r: BTreeSet<&str> = REQUIRED_RECEIPT_FIELDS.iter().copied().collect();
+    let v2 = match receipt["veilcap_receipt_version"].as_str() {
+        Some("1.0") => {
+            if require_clean_lineage {
+                return fail_early(
+                    vec![
+                        "PROVENANCE_V2_REQUIRED: --require-clean-lineage requires a v2.0 receipt (got '1.0')"
+                            .into(),
+                    ],
+                    json!({}),
+                );
+            }
+            false
+        }
+        Some("2.0") => true,
+        _ => {
+            return fail_early(
+                vec!["RECEIPT_SCHEMA_ERROR: unsupported receipt version".into()],
+                json!({}),
+            )
+        }
+    };
+    let mut required_r: BTreeSet<&str> = REQUIRED_RECEIPT_FIELDS.iter().copied().collect();
+    if v2 {
+        required_r.insert("provenance_attestations");
+    }
     let actual_r: BTreeSet<&str> = receipt_obj.keys().map(String::as_str).collect();
     let missing_r: Vec<&str> = required_r.difference(&actual_r).copied().collect();
     let extra_r: Vec<&str> = actual_r.difference(&required_r).copied().collect();
@@ -1316,6 +1471,71 @@ pub fn verify_receipt_files(
     }
 
     let recomputed = aggregate_ledger_stats(&records);
+    let mut expected_summary_keys: BTreeSet<&str> = [
+        "secrets_sealed",
+        "data_cells_sealed",
+        "plaintext_secret_exposures",
+        "authorized_unseals",
+        "allows",
+        "attacks_blocked",
+        "blocked_by_code",
+        "biba_taint_events",
+        "endorsements_granted",
+        "delegations",
+        "revocations",
+        "mcp_manifests_verified",
+        "final_context_integrity",
+        "ledger_event_count",
+        "ledger_head_hash",
+        "ledger_sha256",
+    ]
+    .into_iter()
+    .collect();
+    if v2 {
+        expected_summary_keys.extend([
+            "provenance_sources_tagged",
+            "provenance_passes_minted",
+            "provenance_passes_consumed",
+            "inkscrub_events",
+            "inkscrub_chars_stripped",
+        ]);
+    }
+    let actual_summary_keys: BTreeSet<&str> = summary_obj.keys().map(String::as_str).collect();
+    let missing_s: Vec<&str> = expected_summary_keys
+        .difference(&actual_summary_keys)
+        .copied()
+        .collect();
+    let extra_s: Vec<&str> = actual_summary_keys
+        .difference(&expected_summary_keys)
+        .copied()
+        .collect();
+    if !missing_s.is_empty() || !extra_s.is_empty() {
+        errors.push(format!(
+            "SUMMARY_SCHEMA_ERROR: missing={missing_s:?} extra={extra_s:?}"
+        ));
+    }
+    if v2 {
+        for (key, expected) in recomputed.provenance_counts() {
+            if expected.is_null() || summary_obj.get(&key) != Some(&expected) {
+                errors.push(format!("SUMMARY_{}_MISMATCH", key.to_ascii_uppercase()));
+            }
+        }
+        if receipt["provenance_attestations"].as_array()
+            != Some(&recomputed.provenance_attestations)
+        {
+            errors.push("PROVENANCE_ATTESTATIONS_MISMATCH".into());
+        }
+        if require_clean_lineage
+            && recomputed
+                .provenance_attestations
+                .iter()
+                .any(|a| a["clean_lineage"].as_bool() != Some(true))
+        {
+            errors.push("PROVENANCE_LINEAGE_NOT_CLEAN".into());
+        }
+    } else if !recomputed.provenance_attestations.is_empty() {
+        errors.push("RECEIPT_SCHEMA_ERROR: legacy receipt cannot attest provenance events".into());
+    }
     let checks: &[(&str, Value)] = &[
         ("secrets_sealed", json!(recomputed.secrets_sealed)),
         ("data_cells_sealed", json!(recomputed.data_cells_sealed)),
@@ -1340,6 +1560,31 @@ pub fn verify_receipt_files(
                 summary_obj.get(*field_name)
             ));
         }
+    }
+    if summary_obj
+        .get("plaintext_secret_exposures")
+        .and_then(Value::as_u64)
+        != Some(0)
+    {
+        errors.push(format!(
+            "SUMMARY_PLAINTEXT_EXPOSURES_INVALID: expected 0, got {:?}",
+            summary_obj.get("plaintext_secret_exposures")
+        ));
+    }
+    match summary_obj
+        .get("final_context_integrity")
+        .and_then(Value::as_str)
+    {
+        Some("TRUSTED") => {
+            if recomputed.biba_taint_events > 0 {
+                errors.push(format!(
+                    "SUMMARY_INTEGRITY_MISMATCH: ledger recorded {} BIBA_TAINT event(s) but receipt claims TRUSTED",
+                    recomputed.biba_taint_events
+                ));
+            }
+        }
+        Some("UNTRUSTED") => {}
+        other => errors.push(format!("SUMMARY_INTEGRITY_INVALID: {other:?}")),
     }
 
     VerificationResult {

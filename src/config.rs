@@ -358,6 +358,23 @@ pub fn load_config_value(
     };
 
     let mut policy = Policy::new(profile);
+    if let Some(rules) = root.get("provenance_rules") {
+        policy.provenance_rules = serde_json::from_value(rules.clone())
+            .map_err(|e| ConfigError::Invalid(format!("invalid provenance_rules: {e}")))?;
+        if policy.provenance_rules.iter().any(|r| {
+            r.max_uses == 0
+                || r.ttl_seconds <= 0.0
+                || std::time::Duration::try_from_secs_f64(r.ttl_seconds).is_err()
+        }) {
+            return Err(ConfigError::Invalid(
+                "invalid provenance pass TTL or max_uses".into(),
+            ));
+        }
+    }
+    if let Some(prompt) = root.get("trusted_prompt") {
+        policy.trusted_prompt = serde_json::from_value(prompt.clone())
+            .map_err(|e| ConfigError::Invalid(format!("invalid trusted_prompt: {e}")))?;
+    }
 
     if let Some(mcp_sinks) = root.get("mcp_sinks").and_then(|v| v.as_object()) {
         for (tool_name, s_raw) in mcp_sinks {

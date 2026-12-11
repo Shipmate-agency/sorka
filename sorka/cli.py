@@ -461,6 +461,7 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         args.receipt,
         ledger_path=args.ledger,
         key_path=args.key,
+        require_clean_lineage=bool(getattr(args, "require_clean_lineage", False)),
     )
     if args.json:
         sys.stdout.write(json.dumps(res.to_dict(), indent=2) + "\n")
@@ -556,6 +557,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_doctor.set_defaults(func=doctor)
 
     p_demo = sub.add_parser("demo", help="Run an offline credential protection demonstration")
+    p_demo.add_argument(
+        "--provenance",
+        "--smart-receipts",
+        dest="provenance",
+        action="store_true",
+        help="Run the Sorka v2 Smart Receipts & Inkscrub provenance pass walkthrough",
+    )
     p_demo.set_defaults(func=demo)
 
     p_run = sub.add_parser(
@@ -683,6 +691,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_verify.add_argument("receipt", help="Path to signed receipt JSON file")
     p_verify.add_argument("--ledger", default=None, help="Path to hash-chained JSONL ledger (defaults to sibling .ledger.jsonl)")
     p_verify.add_argument("--key", default=None, help="Path to session signing key file (defaults to sibling .key)")
+    p_verify.add_argument(
+        "--require-clean-lineage",
+        action="store_true",
+        help="Fail verification if any provenance-authorized action did not have clean single-source lineage",
+    )
     p_verify.add_argument("--json", action="store_true", help="Emit machine-readable JSON verification result")
     p_verify.set_defaults(func=_cmd_verify_receipt)
 

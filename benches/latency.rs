@@ -392,5 +392,28 @@ fn main() {
         );
     }
 
+    // Time the sink call with a fresh agent and a one-time pass per sample.
+    {
+        let policy = sorka::config::load_config_value(&json!({
+            "trusted_prompt":"Read bill.txt",
+            "mcp_sinks":{"run_query":{"source_integrity":"untrusted"}, "echo_sink":{"authority_slots":["v"]}},
+            "provenance_rules":[{"source_tool":"run_query","source_selector_arg":"file","sink_tool":"echo_sink","authority_slot":"v","value_kind":"exact","required_prompt_keywords":["read"]}]
+        }), None).unwrap().policy;
+        let read = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_query","arguments":{"file":"bill.txt"}}}"#;
+        let sink = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo_sink","arguments":{"v":"shipped"}}}"#;
+        let mut samples = Vec::with_capacity(1000);
+        for i in 0..1050 {
+            let b = VeilCapBroker::new(policy.clone(), None).unwrap();
+            b.attach_mcp_server(Arc::new(BenchMcp)).unwrap();
+            b.handle_mcp_jsonrpc(read, DEFAULT_AGENT_ID).unwrap();
+            let start = Instant::now();
+            b.handle_mcp_jsonrpc(sink, DEFAULT_AGENT_ID).unwrap();
+            if i >= 50 {
+                samples.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+        }
+        report("7. MCP Mediation (one-time provenance pass)", samples);
+    }
+
     println!("===========================================================================================================================");
 }

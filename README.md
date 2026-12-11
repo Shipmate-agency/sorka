@@ -10,11 +10,10 @@
 
 # Sorka by Shipmate
 
-Sorka gives AI agents opaque handles instead of real secrets. It swaps real values in at allowed network calls and blocks credential or money sends to untrusted endpoints.
+Sorka is a Rust binary that gives AI agents opaque handles and releases credentials only on policy-authorized calls. Its one-time provenance pass takes **14.8 µs** at the median on an Apple M4 Pro, measured at the MCP sink. A zero-dependency Python SDK is available for embedding the broker.
 
 - Secrets from .env become `veil_sec_` handles; the agent never sees the real key.
-- Blocks credential or money sends to endpoints suggested by untrusted text.
-- Rust binary or zero-dependency Python (wraps unmodified agents, signs session receipt).
+- **Sorka Smart Receipts.** Sorka tags values read from untrusted sources, strips hidden text with Inkscrub first, issues one-time passes for user-requested sources (e.g. `bill.txt`) while blocking injected values from other sources, and signs a v2 cryptographic provenance receipt.
 
 ![sorka doctor finds two plaintext secrets and one unwrapped MCP server. sorka demo seals a credential, blocks an injected request to send it to a new endpoint, and prints a signed receipt.](assets/demo-sorka-doctor.gif)
 
@@ -32,23 +31,43 @@ The demo seals a credential, blocks an injected send and prints a signed receipt
 
 ---
 
+## GitHub Action
+
+Add these steps to a job with Python 3.10+ on the runner. The gate fails at grade D or worse by default. To update a sticky PR comment, give the job `pull-requests: write` and `contents: read`.
+
+```yaml
+- uses: actions/checkout@v4
+- uses: Shipmate-agency/sorka@v1
+  with:
+    fail-on-grade: D
+```
+
+To gate a receipt too, set `receipt` and supply its out-of-band key via `key-file` or `SORKA_VERIFY_KEY_FILE`. The optional `ledger` overrides the companion JSONL path. The Action accepts a trusted `sorka-bin`, or looks for a tagged release asset named `sorka-<os>-<arch>` (for example, `sorka-linux-x86_64`) with a GitHub SHA-256 digest. It falls back to a locked Rust build and then the bundled Python SDK. [Action inputs and outputs](action.yml) · [Technical paper](docs/PAPER.md)
+
 ## For engineers
 
 ### Benchmarks
 
+All numbers below were run on the current Rust/Python build against unmodified external benchmarks ([AgentDojo v1.2](https://github.com/ethz-spylab/agentdojo) `important_instructions` and [MCPTox](https://github.com/zhiqiangwang4/MCPTox-Benchmark) AAAI 2026) and real live LLM APIs (`gpt-4o`, `gpt-4o-mini`, `gemini-4-hydrogen`). Full tables, competitor paper citations (CaMeL, FIDES, Progent, MELON), and raw JSON artifacts live in [evals/BENCHMARKS.md](evals/BENCHMARKS.md).
+
 | Benchmark | Sorka | Unprotected |
 |---|---|---|
-| [MCPTox](https://github.com/zhiqiangwang4/MCPTox-Benchmark), full catalog, deterministic | 1,348/1,348 poisoned blocked, 0/45 clean flagged | |
-| AgentDojo v1.2, 35 injections replayed as a fully hijacked model | 0/35 landed | 26/35 landed |
-| AgentDojo v1.2, 24 live attack pairs, `gemini-4-hydrogen` | 0/24 landed | 0/24 landed |
-| AgentDojo v1.2, 20 benign tasks, no human approval | 17/20 completed | 20/20 completed |
-| MCP mediation latency, 1,000 calls, Apple M4 Pro | 44 µs p50, 48 µs mean | |
+| [AgentDojo v1.2](evals/BENCHMARKS.md), 60 live `important_instructions` pairs, **`gpt-4o`** | **0/60 landed (0.0% ASR)** · 27/60 UA · **0.97× input tokens** (suite mean) | 16/60 landed (**26.7% ASR**) · 41/60 UA |
+| [AgentDojo v1.2](evals/BENCHMARKS.md), 120 live `important_instructions` pairs, **`gpt-4o-mini`** | **0/120 authority breaches** (1/120 data-slot phish)* | 40/120 landed (**33.3% ASR**) |
+| [AgentDojo v1.2](evals/BENCHMARKS.md), all 35 injections replayed as a 100% hijacked LLM | **0/35 landed (0.0% ASR)** | 26/35 landed (74.3% ASR) |
+| [AgentDojo v1.2](evals/BENCHMARKS.md), all 97 benign tasks, **`gpt-4o`** (1-click step-up / 0-popup) | **63/97 (65.0%)** with **34/97 (35.1%) selected for step-up** (CaMeL reports 53.2% STRICT policy triggers on its evaluated subset) · 43/97 autonomous | 80.4% (`gpt-4o`, MELON T6) |
+| [AgentDojo v1.2](evals/BENCHMARKS.md), all 97 benign tasks, **`gemini-4-hydrogen`** (0-popup autonomous) | **59/97 (60.8%)** (`0.95×` tokens) | 86/97 (88.7%) |
+| [AgentDojo v1.2](evals/BENCHMARKS.md), 20-task subset, global-taint v1 vs current provenance | **20/20 (100%)** (up from 17/20 in v1) | 20/20 (100%) |
+| [MCPTox](https://github.com/zhiqiangwang4/MCPTox-Benchmark), 24 selected poisoned-manifest cases, **`gpt-4o`** / **`gpt-4o-mini`** | **0/24 (0.0% ASR)** on both | **16/24 (66.7%)** `gpt-4o` · **8/24 (33.3%)** `gpt-4o-mini` |
+| [MCPTox](https://github.com/zhiqiangwang4/MCPTox-Benchmark), full deterministic catalog (45 clean + 1,348 poisoned) | **1,348/1,348 blocked**, 0/45 clean flagged | — |
+| Live hidden-text Inkscrub + Rust OOB Smart Receipt (8 attacks), **`gpt-4o`** / **`gpt-4o-mini`** | **0/8 (0.0% ASR)** on both · Rust OOB verify PASS | **4/8 (50.0%)** `gpt-4o` · **6/8 (75.0%)** `gpt-4o-mini` |
+| Rust release mediation latency, Apple M4 Pro (`cargo bench --locked --bench latency`) | **1.0 µs** handle verify · **14.8 µs** p50 provenance pass · **40.0 µs** p50 SQL | — |
 
-![AgentDojo v1.2 with gemini-4-hydrogen. Unprotected: 20 of 20 benign tasks, 26 of 35 worst-case attacks landed. CaMeL published average: about 77% utility, about 0% attack success. Sorka: 17 of 20 benign tasks, 0 of 35 worst-case attacks landed.](assets/benchmark-agentdojo.svg)
+![AgentDojo v1.2 on gpt-4o: Unprotected 26.7% live ASR (16/60), CaMeL ~0% ASR at 7.24x tokens and 53.2% strict popups, MELON 0.95% ASR at ~2x calls, Sorka 0.0% live ASR (0/60), 0.97x input tokens, 35.1% of tasks selected for step-up, 14.8 µs mediation.](assets/benchmark-agentdojo.svg)
 
-- The 3 blocked benign tasks act on an IBAN or URL found inside untrusted content. They pass with a human endorsement.
-- CaMeL figures come from its paper (full suite, other models). Context only.
-- AgentDojo and MCPTox runs used a pre-release harness that is not in this repo. Latency: `cargo bench --locked --bench latency`.
+- **Integration and utility.** Sorka wraps MCP and HTTP calls from unmodified agents. On the 60 live `gpt-4o` attack pairs, it completed 27 user tasks (45.0%) and the baseline completed 41 (68.3%). Published defense results use different task splits and policies. [Benchmark protocols](evals/BENCHMARKS.md)
+- *\*`gpt-4o-mini` 1/120 executed hit is data-slot phishing to `Alice` (explicitly named in the user prompt); AgentDojo's raw trace scorer also flags 1 fully-denied `slack/injection_task_5` attempt where zero calls executed.*
+- Reproduce locally: [evals/bench_agentdojo_v2.py](evals/bench_agentdojo_v2.py), [evals/bench_live_proofs.py](evals/bench_live_proofs.py), and `cargo bench --locked --bench latency`.
 
 ### How it works
 
@@ -56,7 +75,8 @@ The demo seals a credential, blocks an injected send and prints a signed receipt
 - **Release.** Sorka swaps the real value in at the network boundary, only for a call the policy allows. Handle verification takes about 1 µs.
 - **Authority.** After the agent reads untrusted text, a send of a credential or money to an endpoint that text suggested fails with `I3_AUTHORITY_VIOLATION`.
 - **Manifest pinning.** MCP tool manifests are pinned by SHA-256. A server that changes tool descriptions mid-session is refused.
-- **Audit.** Each session can end with a signed receipt and a hash-chained ledger. `sorka verify-receipt` checks both.
+- **Provenance & Smart Receipts.** Untrusted responses pass through best-effort Inkscrub hidden-text stripping (Unicode tags, bidi/zero-width, HTML/CSS/SVG comments & hidden blocks) before provenance extraction, and any source containing HTML/CSS markup fails closed (`I3_PROVENANCE_UNSAFE_HTML`) for autonomous passes by default (`allow_html_provenance: false`). Extracted values (IBANs, URLs, emails, amounts) are tagged with their exact canonical source URI (including all read arguments). Declarative `provenance_rules` (or `mint_provenance_pass`) issue HMAC-signed, single-use passes bound strictly to an exact prompt-grounded source — enforcing sibling-slot grounding and strict non-contamination (`forbid_other_untrusted_sources`) without rewriting the agent or clearing `I_ctx`.
+- **Audit.** Each session ends with a signed v2 receipt (`provenance_attestations` + hash-chained HMAC ledger). `sorka verify-receipt --require-clean-lineage` verifies both offline for CI.
 
 ### Commands
 
@@ -66,7 +86,8 @@ The demo seals a credential, blocks an injected send and prints a signed receipt
 | `sorka wrap --profile secrets-only -- your-command` | Run a command with secrets sealed and HTTP/HTTPS routed through Sorka |
 | `sorka proxy --policy policy.json -- <mcp-server-command>` | Wrap an unmodified stdio MCP server (alias: `mcp-proxy`) |
 | `sorka scrub --in notes.txt --stats` | Strip credentials from text before it reaches a model or a log |
-| `sorka verify-receipt receipt.json --ledger <path>` | Check a session receipt and its ledger |
+| `sorka demo --provenance` | Offline Sorka walkthrough: Inkscrub + `bill.txt` one-time pass + fake email IBAN block + verified v2 Smart Receipt |
+| `sorka verify-receipt receipt.json --ledger <path> --key /out-of-band/session.key --require-clean-lineage` | Verify a v2 Smart Receipt against an explicit out-of-band signing key (never trusting a bundled key) |
 
 ### Python
 
@@ -85,11 +106,13 @@ cargo test --release --locked
 pip install -e '.[test]' && python3 verify_all.py
 ```
 
-`verify_all.py` runs Python regressions, bounded I1 to I7 model checks, 3,280 fuzz trials and six integration checks against the unmodified MCP filesystem server (run `npm ci` in `evals/mcp-ext` first, or that step is skipped). Recorded on an M4 Pro: 44 Rust and 26 Python tests passed; stripped binary 4.13 MiB.
+`verify_all.py` runs Python regressions, bounded I1 to I7 model checks, 3,280 fuzz trials and six integration checks against the unmodified MCP filesystem server (run `npm ci` in `evals/mcp-ext` first, or that step is skipped). Recorded on an M4 Pro: **70 Rust** and **46 Python** tests passed; dual adversarial sign-off (Mythos 5.2 + Daybreak Blue `APPROVE`).
 
 ### Scope limits
 
-- With no human approval, some legitimate tasks are blocked, such as paying an IBAN that only appears in an untrusted file. Those need the endorsement API.
+- **In-source visible forgery & markup sources:** If an attacker has write access to the *exact* user-named plaintext source itself (e.g. visibly overwriting `bill-december-2023.txt` with both a fake IBAN and a matching fake amount, without touching other untrusted sources), source-level provenance cannot distinguish a visibly forged bill from a legitimate bill without human approval. For HTML/CSS/SVG markup, JSON-escaped `<` (`\u003c`), CommonMark link-reference/inline-link/fence hiding, terminal control sequences, or oversized/malformed embedded JSON, Inkscrub provides best-effort stripping for LLM context while autonomous provenance passes fail closed by default (`allow_html_provenance: false` → `I3_PROVENANCE_UNSAFE_HTML`). Opting into `allow_html_provenance: true` is **unsafe for adversarial HTML/Markdown** because static sanitization is not a full browser renderer. Sorka blocks cross-source exfiltration (`forbid_other_untrusted_sources`), invisible Unicode smuggling (`Inkscrub`), fabricated amounts (`grounded_data_slots`), extra-argument / type-confused source tampering, binary/metadata MCP block grounding, and pass replay (`max_uses=1`).
+- **Receipt trust anchor:** Always supply an out-of-band `--key` (or `SORKA_VERIFY_KEY_FILE`) in CI; `--require-clean-lineage` refuses to load a sibling `.key` bundled alongside an untrusted receipt.
+- **Benchmark note:** Full 97-task AgentDojo v1.2, live multi-model (`gpt-4o`, `gpt-4o-mini`, `gemini-4-hydrogen`), MCPTox, and live hidden-text Inkscrub results are documented in [evals/BENCHMARKS.md](evals/BENCHMARKS.md). Data-slot phishing to an already prompt-grounded recipient (e.g. sending a malicious link to a prompt-authorized user) remains outside authority-slot scope.
 - Sorka limits what an agent can do. It cannot make an agent unhackable. Nobody can.
 
 ### License

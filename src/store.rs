@@ -404,6 +404,10 @@ impl SealedStore {
         }
     }
 
+    pub(crate) fn provenance_ledger(&self) -> crate::provenance::ProvenanceLedger {
+        crate::provenance::ProvenanceLedger::new(&self.session_id, *self.key)
+    }
+
     pub fn session_id(&self) -> &str {
         &self.session_id
     }

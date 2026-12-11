@@ -25,6 +25,7 @@ from .endorse import (
     interactive_cli_endorser,
 )
 from .http_proxy import VeilCapHTTPProxy
+from .inkscrub import InkscrubReport, scrub_json_value, scrub_untrusted_text
 from .init_policy import (
     classify_mcp_tool,
     compute_manifest_pins,
@@ -45,6 +46,15 @@ from .lattice import (
 from .mcp_http import VeilCapHTTPMCPProxy
 from .mcp_stdio import VeilCapStdioMCPProxy
 from .membrane import SubagentSession, VeilCapBroker, VeilCapError
+from .provenance import (
+    ConsumedProvenance,
+    ProvenanceDenyError,
+    ProvenanceLedger,
+    ProvenancePass,
+    ProvenanceRule,
+    SourceId,
+    ValueKind,
+)
 from .providers import (
     PROVIDER_REGISTRY,
     AutoPolicyResult,
@@ -65,6 +75,7 @@ __all__ = [
     "AuditLedger",
     "AutoPolicyResult",
     "CellKind",
+    "ConsumedProvenance",
     "DEFAULT_AGENT_ID",
     "DelegationError",
     "DiscoveryReport",
@@ -75,11 +86,16 @@ __all__ = [
     "EndorsementRequest",
     "EphemeralCA",
     "EphemeralCAError",
+    "InkscrubReport",
     "Integrity",
     "Label",
     "MCPServerFinding",
     "PROVIDER_REGISTRY",
     "Policy",
+    "ProvenanceDenyError",
+    "ProvenanceLedger",
+    "ProvenancePass",
+    "ProvenanceRule",
     "ProviderConfigError",
     "ProviderSpec",
     "SandboxError",
@@ -90,6 +106,8 @@ __all__ = [
     "SecurityProfile",
     "SinkSpec",
     "SlotKind",
+    "SourceId",
+    "ValueKind",
     "SealedCell",
     "SealedStore",
     "SubagentSession",
