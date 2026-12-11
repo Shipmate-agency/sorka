@@ -46,7 +46,7 @@ Add these steps to a job with Python 3.10+ on the runner. The gate fails at grad
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: Shipmate-agency/sorka@v1
+- uses: Shipmate-agency/sorka@v1.0.0
   with:
     fail-on-grade: D
 ```
