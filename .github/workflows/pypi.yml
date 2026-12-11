@@ -1,0 +1,24 @@
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Git tag or ref to build and publish (defaults to main)'
+        required: false
+        default: 'v1.0.0'
+
+jobs:
+  publish:
+    name: Build and publish to PyPI
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || 'main' }}
+      - uses: astral-sh/setup-uv@v5
+      - run: uv build --out-dir dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
