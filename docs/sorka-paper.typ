@@ -2,7 +2,7 @@
 #let running-title = "Sorka: Deterministic Capability Mediation and Smart Receipts for AI Agents"
 #let ink = rgb("#262b30")
 #let muted = rgb("#505960")
-#set document(title: paper-title, author: "Dee (deeflect)", date: datetime(year: 2026, month: 12, day: 11, hour: 12, minute: 0, second: 0), keywords: ("AI Agent Security", "Prompt Injection", "Capability-Based Security", "Information-Flow Control", "Model Context Protocol (MCP)", "Cryptographic Provenance", "Audit Receipts"))
+#set document(title: paper-title, author: "Dmitrii Kargaev", date: datetime(year: 2026, month: 12, day: 11, hour: 12, minute: 0, second: 0), keywords: ("AI Agent Security", "Prompt Injection", "Capability-Based Security", "Information-Flow Control", "Model Context Protocol (MCP)", "Cryptographic Provenance", "Audit Receipts"))
 #set page(paper: "us-letter", margin: 1in,
   header: context if counter(page).get().first() > 1 {
     text(size: 8.5pt, fill: muted, running-title)
@@ -48,7 +48,7 @@
 #block[#set par(justify: false, leading: 5pt)
 #text(size: 22pt, weight: "bold", paper-title)]
 #v(6pt)
-*Dee (deeflect)* · Shipmate · #link("mailto:hello@shipmate.agency")[hello\@shipmate.agency] \
+*Dmitrii Kargaev* · Shipmate · #link("mailto:hello@shipmate.agency")[hello\@shipmate.agency] \
 December 11, 2026 \
 #text(size: 9.5pt)[#link("https://sorka.shipmate.agency")[https://sorka.shipmate.agency] · #link("https://github.com/Shipmate-agency/sorka")[https://github.com/Shipmate-agency/sorka]]
 #v(3pt)
@@ -284,4 +284,4 @@ Shipmate (shipmate.agency) self-funded this work. The author is affiliated with 
 
 #refitem(11, [MCPProxy contributors. _MCPProxy._ Software repository and gateway documentation, accessed December 2026. #link("https://github.com/smart-mcp-proxy/mcpproxy-go")[https://github.com/smart-mcp-proxy/mcpproxy-go].]) <ref-11>
 
-#refitem(12, [Dee (deeflect) and Shipmate. _Sorka._ Software, evaluation harnesses and data, tag v1, 2026. #link("https://github.com/Shipmate-agency/sorka/tree/v1")[https://github.com/Shipmate-agency/sorka/tree/v1].]) <ref-12>
+#refitem(12, [Dmitrii Kargaev and Shipmate. _Sorka._ Software, evaluation harnesses and data, tag v1, 2026. #link("https://github.com/Shipmate-agency/sorka/tree/v1")[https://github.com/Shipmate-agency/sorka/tree/v1].]) <ref-12>

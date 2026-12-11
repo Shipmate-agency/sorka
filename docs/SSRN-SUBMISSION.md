@@ -11,7 +11,7 @@ fontsize: 10.5pt
 **Title**  
 Sorka: Deterministic Capability Mediation, Value-Level Provenance, and Offline-Verifiable Smart Receipts for Unmodified AI Agents
 
-**Author**  Dee (deeflect) · Shipmate · hello@shipmate.agency · **Date written**  December 11, 2026
+**Author**  Dmitrii Kargaev · Shipmate · hello@shipmate.agency · **Date written**  December 11, 2026
 
 **Abstract Body**
 
@@ -33,6 +33,6 @@ Computer Science Research Network. Select Security & Privacy (Cybersecurity, Pri
 
 **Pre-upload checklist**
 
-- [ ] Use “Dee (deeflect)” or your legal full name consistently in SSRN, the paper and PDF metadata.
+- [x] Author name `Dmitrii Kargaev` matches SSRN, paper body, and PDF metadata.
 - [ ] Confirm the verification statement, affiliation, email and commercial interest.
-- [ ] Upload `docs/sorka-paper.pdf` and check the SSRN preview.
+- [x] Uploaded `docs/sorka-paper.pdf` to SSRN on December 11, 2026 — **SSRN Abstract ID: `7813358`** (`https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7813358`, CC BY, CSRN: Cybersecurity/Privacy/Networks, AI, Software Engineering).
