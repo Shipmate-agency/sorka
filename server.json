@@ -1,0 +1,20 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Shipmate-agency/sorka",
+  "title": "Sorka",
+  "description": "Local stdio MCP proxy that enforces a capability policy for an existing MCP server.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/Shipmate-agency/sorka",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/Shipmate-agency/sorka#commands",
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "agency.shipmate": {
+        "license": "AGPL-3.0-only",
+        "website": "https://shipmate.agency/tools/sorka"
+      }
+    }
+  }
+}
