@@ -37,7 +37,7 @@ cargo build --release --locked
 
 The demo seals a credential, blocks an injected send and prints a signed receipt. Offline.
 
-**More:** [sorka.shipmate.agency](https://sorka.shipmate.agency) · [SSRN paper](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7813358) · [OWASP MCP mapping](docs/OWASP-MAPPING.md) · [shipmate.agency](https://shipmate.agency) · Companion tool: [Inkscrub](https://github.com/Shipmate-agency/inkscrub) strips hidden instructions from HTML and email before an agent reads them.
+**More:** [sorka.shipmate.agency](https://sorka.shipmate.agency) · [Technical paper](docs/PAPER.md) · [OWASP MCP mapping](docs/OWASP-MAPPING.md) · [shipmate.agency](https://shipmate.agency) · Companion tool: [Inkscrub](https://github.com/Shipmate-agency/inkscrub) strips hidden instructions from HTML and email before an agent reads them.
 
 ---
 
