@@ -3,7 +3,7 @@
   "name": "io.github.Shipmate-agency/sorka",
   "title": "Sorka",
   "description": "Local stdio MCP proxy that enforces a capability policy for an existing MCP server.",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "repository": {
     "url": "https://github.com/Shipmate-agency/sorka",
     "source": "github"

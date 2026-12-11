@@ -9,8 +9,29 @@ license = "AGPL-3.0-only"
 license-files = ["LICENSE", "NOTICE", "TRADEMARK.md", "COMMERCIAL-LICENSE.md"]
 description = "Sorka by Shipmate: sealed credentials and policy mediation for HTTP and MCP"
 readme = "README.md"
+authors = [{ name = "Dmitrii Kargaev", email = "hello@shipmate.agency" }]
 requires-python = ">=3.10"
 dependencies = []
+keywords = ["mcp", "ai-security", "agent", "prompt-injection", "capability", "security"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Security :: Cryptography",
+]
+
+[project.urls]
+Homepage = "https://sorka.shipmate.agency"
+Repository = "https://github.com/Shipmate-agency/sorka"
+Documentation = "https://github.com/Shipmate-agency/sorka#commands"
+Paper = "https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7813358"
+Issues = "https://github.com/Shipmate-agency/sorka/issues"
 
 [project.optional-dependencies]
 test = ["pytest>=8"]

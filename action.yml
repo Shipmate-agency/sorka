@@ -1,5 +1,9 @@
 name: Sorka Doctor & Receipt Gate
+author: Shipmate
 description: Grade workspace configuration and optionally verify a signed receipt offline.
+branding:
+  icon: shield
+  color: blue
 inputs:
   path:
     description: Directory for the read-only configuration scan

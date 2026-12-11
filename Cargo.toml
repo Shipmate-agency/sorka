@@ -1,9 +1,32 @@
 [package]
 name = "sorka"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Sorka by Shipmate: single-binary Rust cryptographic capability membrane for AI agents, MCP tool chains, and ambient-credential runtimes"
+repository = "https://github.com/Shipmate-agency/sorka"
+homepage = "https://sorka.shipmate.agency"
+documentation = "https://github.com/Shipmate-agency/sorka#commands"
+readme = "README.md"
+keywords = ["mcp", "ai-security", "agent", "prompt-injection", "capability"]
+categories = ["command-line-utilities", "cryptography", "network-programming"]
+exclude = [
+    "assets/",
+    "docs/",
+    "evals/",
+    "examples/",
+    "formal/",
+    "scripts/",
+    "sorka/",
+    "targets/",
+    "tests/*.py",
+    "tests/__pycache__/",
+    "verify_all.py",
+    "action.yml",
+    "pyproject.toml",
+    "server.json",
+    ".github/",
+]
 
 [lib]
 name = "sorka"

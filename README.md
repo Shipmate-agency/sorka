@@ -19,6 +19,15 @@ Sorka is a Rust binary that gives AI agents opaque handles and releases credenti
 
 ## Quick start
 
+Download a prebuilt binary from [GitHub Releases](https://github.com/Shipmate-agency/sorka/releases) or install with Cargo:
+
+```bash
+cargo install sorka
+sorka demo
+```
+
+Or build from source:
+
 ```bash
 git clone https://github.com/Shipmate-agency/sorka.git && cd sorka
 cargo build --release --locked
@@ -27,7 +36,7 @@ cargo build --release --locked
 
 The demo seals a credential, blocks an injected send and prints a signed receipt. Offline.
 
-**More:** [sorka.shipmate.agency](https://sorka.shipmate.agency) · [shipmate.agency](https://shipmate.agency) · Companion tool: [Inkscrub](https://github.com/Shipmate-agency/inkscrub) strips hidden instructions from HTML and email before an agent reads them.
+**More:** [sorka.shipmate.agency](https://sorka.shipmate.agency) · [SSRN paper](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7813358) · [OWASP MCP mapping](docs/OWASP-MAPPING.md) · [shipmate.agency](https://shipmate.agency) · Companion tool: [Inkscrub](https://github.com/Shipmate-agency/inkscrub) strips hidden instructions from HTML and email before an agent reads them.
 
 ---
 
