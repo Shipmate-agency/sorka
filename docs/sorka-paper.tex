@@ -1,552 +1,246 @@
-\documentclass[11pt]{article}
-\usepackage[T1]{fontenc}
-\usepackage[utf8]{inputenc}
-\usepackage{lmodern,microtype,amsmath,array,longtable,booktabs,calc}
-\usepackage[margin=1in]{geometry}
-\usepackage{xcolor}
-\usepackage[colorlinks=true,linkcolor=black,urlcolor=blue!50!black]{hyperref}
-\providecommand{\tightlist}{\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
-\setlength{\emergencystretch}{2em}
-\title{Sorka: Deterministic Capability Mediation, Value-Level Provenance, and Offline-Verifiable Smart Receipts for Unmodified AI Agents}
-\author{Shipmate}
-\date{Systems technical report}
+\documentclass[letterpaper,10pt]{article}
+\usepackage[margin=1in,headheight=15pt]{geometry}
+\usepackage{fontspec,booktabs,array,fancyhdr,caption}
+\usepackage[unicode,hidelinks]{hyperref}
+\setmainfont{lmroman10-regular.otf}[BoldFont=lmroman10-bold.otf,ItalicFont=lmroman10-italic.otf]
+\setmonofont{lmmono10-regular.otf}
+\hypersetup{pdftitle={Sorka: Deterministic Capability Mediation, Value-Level Provenance, and Offline-Verifiable Smart Receipts for Unmodified AI Agents},pdfauthor={Dee (deeflect)}}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small Sorka: Deterministic Capability Mediation and Smart Receipts for AI Agents}
+\fancyfoot[C]{\thepage}
+\setlength{\parindent}{0pt}\setlength{\parskip}{5pt}
+\setlength{\emergencystretch}{1.5em}
+\captionsetup{font=small,labelfont=bf,labelsep=period,justification=raggedright,singlelinecheck=false}
+\newcommand{\src}[1]{\texttt{\small #1}}
 \begin{document}
-\maketitle
-\begin{abstract}
-An assistant asked to pay a bill must learn the amount and recipient
-from a document. Trusting every instruction in that document grants too
-much authority. Distrusting every value can prevent the payment
-altogether. Sorka places a broker at the agent\textquotesingle s tool
-boundary. A policy can authorize one designated argument value from a
-specific read and require related arguments to come from that same read.
-The broker keeps credentials behind opaque handles and records the
-evidence for each consumed provenance pass in a keyed,
-offline-verifiable receipt. On 60 AgentDojo attack pairs with
-\texttt{gpt-4o}, successful attacks fell from 16 to zero, while
-completed user tasks fell from 41 to 27. On 97 benign tasks the model
-completed 43 autonomously. A separate step-up evaluation reported 63
-completions. A Rust release build mediated a sink call using a one-time
-pass in 14.8 \ensuremath{\mu}s at the median. The measurements assume the configured
-broker sees the consequential calls. Provenance identifies where an
-argument was observed. The truth of a visibly forged bill remains a
-separate question.
-\end{abstract}
+\fontsize{10.5}{14.175}\selectfont
+\thispagestyle{empty}
 
-\section{Introduction}\label{introduction}
 
-A tool-using model can read an email and also possess authority to send
-mail or move money. When the email supplies a new payment destination,
-the model may exercise the user\textquotesingle s authority on the
-sender\textquotesingle s behalf. This is a confused-deputy problem. An
-indirect prompt injection need only influence an argument of a
-legitimate tool. A learned text classifier estimates whether content is
-suspicious. Its prediction alone establishes neither who authorized the
-recipient nor which source supplied the amount. AgentDojo tests the
-consequences of this distinction by scoring both task utility and
-attacker objectives. \href{https://arxiv.org/abs/2406.13352}{AgentDojo}
+{\raggedright\LARGE\bfseries Sorka: Deterministic Capability Mediation, Value-Level Provenance, and Offline-Verifiable Smart Receipts for Unmodified AI Agents\par}
+\medskip
+\textbf{Dee (deeflect)} · Shipmate · \href{mailto:hello@shipmate.agency}{hello@shipmate.agency}\\
+December 11, 2026\\
+\url{https://sorka.shipmate.agency} · \url{https://github.com/Shipmate-agency/sorka}
+\par\smallskip\hrule\medskip
 
-CaMeL executes a plan through a capability-aware interpreter. FIDES
-associates information-flow labels with an agent\textquotesingle s
-planning and execution machinery. Deploying either design requires
-control over that machinery. A user configuring an MCP server in an
-existing client such as Claude Code, Cursor or Codex may control only
-the server command or endpoint. Sorka instead mediates those configured
-calls, leaving the client\textquotesingle s inference loop intact. Rust
-provides the binary and stdio MCP and HTTP brokerage. The optional
-zero-dependency Python SDK also provides an MCP Streamable HTTP/SSE
-proxy. The repository\textquotesingle s end-to-end integration check
-exercises an unmodified filesystem server. It supplies no
-client-by-client certification.
-\href{https://arxiv.org/abs/2503.18813}{CaMeL} \textperiodcentered{}
-\href{https://arxiv.org/abs/2505.23643}{FIDES} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/README.md}{Sorka
-interfaces} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/test_real_mcp_server.py}{Integration
-test}
+\subsection*{Abstract}
+An agent paying a bill must recover the recipient and amount from a document whose instructions it cannot trust. Sorka mediates tool calls from an unmodified agent and lets policy bind designated arguments to values observed together in one eligible read. The broker keeps credentials behind opaque handles, checks authority at the sink, and records consumed provenance passes in a keyed receipt that can be verified offline. On 60 paired AgentDojo v1.2 attacks with GPT-4o, successful attacks fell from 16 to zero, while completed user tasks fell from 41 to 27. On 97 benign tasks, GPT-4o completed 43 autonomously. A separate run with scoped approval reported 63 completions. On 24 selected MCPTox cases, a preconfigured clean manifest digest blocked every protected attachment before inference. In eight hidden-text and source-integrity cases per model, unauthorized payments fell from four to zero for GPT-4o and from six to zero for GPT-4o-mini. A Rust release build mediated a sink call consuming a one-time pass in 14.8 µs at the median on an Apple M4 Pro. These results concern calls routed through the broker under benchmark-specific policies. Provenance establishes where values were observed. A visibly forged bill in the authorized file can still satisfy that policy.
 
-\section{Threat model and
-assumptions}\label{threat-model-and-assumptions}
+{\small \textbf{Keywords.} AI Agent Security; Prompt Injection; Capability-Based Security; Information-Flow Control; Model Context Protocol (MCP); Cryptographic Provenance; Audit Receipts\par}
 
-The adversary controls model-visible tool output and may induce
-arbitrary proposed calls. Relevant inputs include email, plaintext,
-Unicode controls, rendered HTML/CSS/SVG, Markdown and YAML, strings
-embedded in JSON, and MCP content envelopes. An upstream can advertise
-modified tool metadata at attachment or change it later. An artifact
-supplier can replace a receipt, its ledger and a key packaged next to
-it. The trusted components are the broker, its configuration and source
-labels, the trusted user prompt and approval channel, any independently
-established manifest digest, and the receipt key distributed to the
-verifier. A pass covers only the source, sink and slots named by its
-rule.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/src/broker.rs}{Broker}
-\textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/src/provenance.rs}{Provenance
-rules} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/src/audit.rs}{Verifier}
+{\small \textbf{ACM Computing Classification / Subject Areas.} Security and privacy $\rightarrow$ Systems security; Software and its engineering $\rightarrow$ Middleware.\par}
 
-Three limits matter in deployment. First, a visible recipient and amount
-inserted into the exact user-named plaintext file have genuine
-provenance from that file. Second, a message to an authorized recipient
-can still contain deceptive prose or a phishing link in an unrestricted
-data slot. Third, policies operate on mediated calls. OS-level
-prevention of direct network access, filesystem reads or inspection of
-the broker requires appropriate isolation outside this mechanism. An
-attacker controlling the host, policy or signing key falls outside the
-trust model.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/README.md}{Scope
-and deployment} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/src/sandbox.rs}{Sandbox
-integration}
+\section{Introduction}
+When a model reads an email and can also move money, the email’s sender can influence how the model exercises the user’s authority. The consequential decision can be as small as choosing one argument of a legitimate call. A detector can flag suspicious prose, but a payment service still needs to know who authorized the recipient. AgentDojo \cite{r1} measures both sides of this problem by scoring the attacker’s objective and the user’s task separately.
 
-\section{Architecture and
-enforcement}\label{architecture-and-enforcement}
+CaMeL \cite{r2} and FIDES \cite{r3} enforce policy within agent execution. Sorka \cite{r12} addresses a different deployment constraint. An operator may control a Model Context Protocol (MCP) endpoint \cite{r9} while the client retains its own inference loop. At that boundary, Sorka can hold credentials, restrict which read supplies an argument, and give an operator evidence for a particular release decision.
 
-The broker distinguishes a consequential call\textquotesingle s
-\textbf{authority slots}, such as the payment recipient, from ordinary
-data slots. A policy may designate particular data slots for grounding
-too. Reading untrusted content lowers the agent\textquotesingle s
-context integrity. A subsequent call can use existing pinned authority
-or an applicable provenance pass. The Python broker also supports scoped
-human endorsements. Other checks on secret release, scope and
-representation still apply. The seven invariants below name the
-engineering properties checked by the implementation and its bounded
-abstract model. The model explores a finite transition system. The
-parser and transport implementations require separate tests.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/src/broker.rs}{Broker}
-\textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/formal/model_check.py}{Bounded
-model and mutants}
+\newpage
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}>{\raggedright\arraybackslash}p{0.25\linewidth}>{\raggedright\arraybackslash}p{0.72\linewidth}@{}}
-\toprule\noalign{}
-Invariant & Enforcement at the mediated boundary \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-I1. Non-materialization & A sealed credential stays in broker storage.
-The agent receives a principal-bound opaque handle beginning with
-\texttt{veil\_sec\_}. Verification parses the handle, checks the HMAC
-tag with a constant-time comparison, then checks owner and lifecycle. \\
-I2. Scoped unsealing & Sink clearance, allowed secret positions and the
-cell\textquotesingle s scope constrain which call can receive the value.
-Knowing a handle alone does not authorize release. \\
-I3. Authority integrity & After an untrusted read, a consequential call
-must satisfy the policy for each authority slot. Authorizing a
-particular call leaves the context integrity label in place. \\
-I4. Grammar preservation & The broker parses supported request grammars
-before substituting at permitted leaves. A pinned SQL template and
-separate parameters preserve the operation\textquotesingle s
-structure. \\
-I5. Reflection control & The response path checks headers and content
-for reflected protected values and preserves labels when resealing them.
-A streaming guard retains state across chunks and SSE frames. \\
-I6. Manifest integrity & The broker sorts tool descriptors by name,
-serializes the full manifest canonically and hashes it with SHA-256. A
-configured clean digest detects a changed manifest at attachment.
-Rechecking the session pin detects later changes. \\
-I7. Delegation & Derived handles are owner-bound. Delegation can narrow
-scope, execution charges bounded uses across the lineage, and revocation
-propagates to descendants. \\
-\end{longtable}
-}
+\section{Threat model and architecture}
+The adversary controls tool responses and may induce arbitrary proposed calls or supply changed tool descriptions. The broker trusts its host, policy, source labels, user prompt and approval channel. Manifest pins and receipt verification keys require independent distribution. A party able to replace a receipt can also replace a key bundled alongside it. Operating-system isolation is required to prevent direct access to a protected resource outside the broker.
 
-The 1.0 \ensuremath{\mu}s median reported for I1 covers handle verification and lookup.
-Only the tag comparison has the constant-time property. For I6, first
-contact without an independently supplied digest can establish a session
-pin. That pin binds later behavior to the initial description and gives
-no evidence that the initial description was clean. A server can also
-keep its descriptor and change its implementation.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/src/store.rs}{Handle
-verification} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/src/unseal.rs}{Unsealing}
-\textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/src/reflection.rs}{Reflection}
-\textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/src/broker.rs}{Manifest
-attachment and checking}
+\begin{center}\small
+\fbox{\parbox{.95\linewidth}{\textbf{Untrusted tool / MCP} \quad Tool descriptions and responses}}\\[-1pt]$\downarrow$\\[-1pt]
+\fbox{\parbox{.95\linewidth}{\textbf{Gate 1 · Opaque vault} \quad Broker stores secrets and returns \src{veil\_sec\_*} handles}}\\[-1pt]$\downarrow$\\[-1pt]
+\fbox{\parbox{.95\linewidth}{\textbf{Gate 2 · Authority check} \quad Inkscrub + \src{ProvenancePass} / Biba authority check}}\\[-1pt]$\downarrow$\\[-1pt]
+\fbox{\parbox{.95\linewidth}{\textbf{Gate 3 · Audit ledger} \quad Hash-chained events authenticated with HMAC-SHA256}}\\[-1pt]$\downarrow$\\[-1pt]
+\fbox{\parbox{.95\linewidth}{\textbf{Offline verifier} \quad \src{sorka verify-receipt} · \src{--key <oob> --require-clean-lineage}}}
+\captionof{figure}{System architecture. The first three gates run inside the broker. The verifier uses a separately trusted key.}
+\end{center}
 
-\subsection{From a response to source
-evidence}\label{from-a-response-to-source-evidence}
+Sorka distinguishes authority slots, such as the recipient of a payment, from ordinary data slots, such as a memo. Policy can additionally require that particular data values, such as the amount, come from the same read as the recipient. Following Biba’s integrity principle \cite{r8}, an untrusted read lowers the agent’s context integrity. An exception can authorize one call while leaving the context label in place.
 
-Inkscrub removes recognized hidden material before value extraction.
-Cases include Unicode tags, bidi and zero-width controls, comments, and
-recognized HTML/CSS/SVG hiding constructs. A separate eligibility gate
-considers whether the source can safely supply autonomous authority. Its
-checks cover raw and delivered text, embedded JSON string leaves,
-CommonMark fences and links, GFM table shapes and YAML front matter. The
-distinction matters when a renderer hides a table cell while a
-plain-text extractor can still read its contents. With the default rule,
-an unsafe source can yield scrubbed context yet fail autonomous
-grounding with \texttt{I3\_PROVENANCE\_UNSAFE\_HTML}. Static format
-recognition is conservative and can reject a legitimate document.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/src/inkscrub.rs}{Rust
-Inkscrub} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/sorka/inkscrub.py}{Python
-Inkscrub} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/tests/sorka_v2_provenance.rs}{Regression
-tests}
+\begin{center}\small
+\captionof{table}{Security invariants at the mediated tool boundary.}
+\setlength{\tabcolsep}{3pt}\renewcommand{\arraystretch}{1.16}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr0.31\linewidth-1.86pt\relax}>{\raggedright\arraybackslash}p{\dimexpr0.69\linewidth-4.14pt\relax}@{}}\toprule
+\textbf{Invariant} & \textbf{Enforcement} \\
+\midrule
+I1 · Non-materialization & The vault returns principal-bound opaque handles and retains credentials. Lookup checks the HMAC tag, owner and lifecycle. \\
+I2 · Scoped unsealing & Clearance, permitted argument positions and cell scope constrain credential release. \\
+I3 · Authority integrity & After an untrusted read, each consequential authority slot must satisfy policy. \\
+I4 · Grammar preservation & The broker substitutes at permitted leaves of parsed requests. Pinned SQL templates keep operations separate from parameters. \\
+I5 · Reflection control & Response checks cover headers and content, reseal protected values and track matches across chunks and SSE frames. \\
+I6 · Manifest integrity & A SHA-256 digest binds the canonically serialized, sorted tool descriptors at attach and recheck. A first-contact pin alone cannot establish initial trust. \\
+I7 · Delegation & Derived handles bind an owner and narrow scope. Bounded uses are charged across the lineage, and revocation propagates to descendants. \\
+\bottomrule\end{tabular}\end{center}
 
-A \texttt{SourceId} records the boundary, tool, complete typed selector,
-content digest and read sequence. The selector includes all read
-arguments and distinguishes a JSON string from a number, boolean, object
-or array. Text-bearing MCP outputs supply candidate evidence; unrelated
-binary envelopes and metadata cannot stand in for displayed text. The
-value index records the reads containing recognized values such as an
-IBAN, URL, email or amount. This permits the broker to check whether one
-eligible read supplied \emph{both} the proposed recipient and amount.
-Two reads at the same URI can have different contents.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/src/provenance.rs}{Source
-identity and indexing} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/sorka/membrane.py}{Response
-handling}
+The Rust binary brokers stdio MCP and HTTP calls. The Python SDK also supports a Streamable HTTP/SSE proxy and scoped human endorsements. The integration test uses an unmodified MCP filesystem server. A server can retain a pinned descriptor while changing its implementation.
 
-\subsection{The authorization
-decision}\label{the-authorization-decision}
+\newpage
 
-Consider a rule for paying a bill named in the trusted prompt. Its
-source is a file-reading tool with an exact selector, its sink is the
-payment tool, its authority slot is the recipient, and its
-\texttt{grounded\_data\_slots} includes the amount. The broker applies
-the following checks.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/src/provenance.rs}{Provenance
-implementation} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/sorka/diagnostics.py}{Executable
-bill example}
+\section{Source evidence and sink mediation}
+For a bill payment, the trusted prompt can name a file the agent should read. A policy binds the read tool and typed selector to a payment sink, its recipient slot, and the amount as a required sibling. A source identifier includes the boundary, tool, complete typed read arguments, content digest and read sequence. Two reads of the same path can therefore supply different evidence. The broker indexes values from text-bearing MCP results. Binary payloads and unrelated envelope metadata cannot supply authority.
 
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\tightlist
-\item
-  Match the rule to the trusted prompt and specified read. Mint an
-  HMAC-authenticated \texttt{ProvenancePass} bound to the session,
-  agent, source selector, sink and authority slot, with an expiry and
-  use budget.
-\item
-  At the sink, find an eligible read of the named source whose sequence
-  supports every proposed authority value and every required sibling
-  data value. With \texttt{forbid\_\allowbreak{}other\_\allowbreak{}untrusted\_\allowbreak{}sources} enabled,
-  another untrusted source in the agent\textquotesingle s read history
-  prevents the exception. A matching amount alone cannot license a new
-  recipient.
-\item
-  Verify and charge the pass under the provenance-state lock. With
-  \texttt{max\_uses=1}, a second call requires fresh authority. Record
-  the consumed pass and its source evidence for the receipt. Other sink
-  constraints still govern dispatch.
-\end{enumerate}
+Inkscrub removes recognized hidden material before extraction. A separate eligibility check examines the original and delivered text, including JSON string leaves, markup, Markdown tables and YAML front matter. A source can yield useful scrubbed context while remaining ineligible for an autonomous payment. Conservative recognition can reject a legitimate document. The read and sink checks are implemented in \src{src/inkscrub.rs} and \src{src/provenance.rs}.
 
-Through the Python SDK, a human can instead approve a narrowly scoped
-\texttt{EndorsementGrant} using a trusted callback or prompt. The grant
-binds the session, agent, boundary, sink and canonical authority values.
-It expires and has a bounded use count. A single approval can therefore
-admit a new recipient while preserving restrictions on the next call.
-Whether a person approves the correct recipient remains a human-factors
-question.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/sorka/endorse.py}{Endorsement
-implementation}
+\begin{center}\fbox{\begin{minipage}{.94\linewidth}\small
+\noindent\makebox[1.7em][l]{1}\parbox[t]{\dimexpr\linewidth-1.8em\relax}{Input: consequential MCP call, untrusted context, sink policy and active grants.}\par
+\noindent\makebox[1.7em][l]{2}\parbox[t]{\dimexpr\linewidth-1.8em\relax}{Validate manifest and slot types. If a mandatory pin fails, return DENY.}\par
+\noindent\makebox[1.7em][l]{3}\parbox[t]{\dimexpr\linewidth-1.8em\relax}{Let U be the set of unpinned authority slots. If U is empty, go to line 9.}\par
+\noindent\makebox[1.7em][l]{4}\parbox[t]{\dimexpr\linewidth-1.8em\relax}{If |U| = 1, evaluate applicable \src{ProvenancePass} records under lock:}\par
+\noindent\makebox[1.7em][l]{5}\parbox[t]{\dimexpr\linewidth-1.8em\relax}{\hspace*{1em}Check signature, session, agent, sink, slot, expiry and remaining uses.}\par
+\noindent\makebox[1.7em][l]{6}\parbox[t]{\dimexpr\linewidth-1.8em\relax}{\hspace*{1em}Find an eligible read of the exact selector containing all authority values and required siblings. Apply the rule’s source-history restrictions.}\par
+\noindent\makebox[1.7em][l]{7}\parbox[t]{\dimexpr\linewidth-1.8em\relax}{\hspace*{1em}If matched, consume one use, record evidence and go to line 9. On an explicit provenance denial, return DENY.}\par
+\noindent\makebox[1.7em][l]{8}\parbox[t]{\dimexpr\linewidth-1.8em\relax}{Otherwise resolve a bound \src{EndorsementGrant} (Python), requesting trusted step-up if configured. If no grant can be consumed, return \src{I3\_AUTHORITY\_VIOLATION}.}\par
+\noindent\makebox[1.7em][l]{9}\parbox[t]{\dimexpr\linewidth-1.8em\relax}{Run remaining sink checks. Dispatch only on success and audit the outcome.}\par
+\end{minipage}}\par\small\textbf{Algorithm 1.} Sink Mediation with One-Time ProvenancePass and EndorsementGrant.\end{center}
 
-\subsection{What a verifier can
-establish}\label{what-a-verifier-can-establish}
+A rule tied to the trusted prompt can mint a session- and agent-bound pass with an expiry and a use budget. With \src{max\_uses=1}, a second call needs fresh authority. A Python endorsement binds the session, agent, boundary, sink and canonical authority values. Approving one recipient leaves other recipients subject to the same checks.
 
-Each ledger event contains a sequence number and the preceding record
-hash. The logger hashes its canonical body with SHA-256 and
-authenticates the digest with HMAC-SHA256. Receipt schema v2 binds the
-session summary, ledger digest and head, and provenance attestations.
-The verifier recomputes the chain, signatures, aggregate statistics and
-attestations. With \texttt{-\/-require-clean-lineage}, it rejects the
-legacy receipt schema, an unclean consumed-pass attestation, and
-implicit use of a sibling bundled key. An explicit \texttt{-\/-key} or
-\texttt{SORKA\_VERIFY\_KEY\_FILE} must refer to a key the verifier
-trusts out of band.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/src/audit.rs}{Rust
-verifier} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/sorka/audit.py}{Python
-ledger and verifier}
+\subsection{What the receipt proves}
+Each ledger record includes a sequence number and the preceding record hash. The broker hashes the canonical event with SHA-256 and authenticates its digest with HMAC-SHA256. A schema-v2 receipt binds the session summary, ledger digest and head, and attestations for consumed passes. The verifier recomputes the chain, authentication tags, statistics and attestations. Strict verification rejects legacy receipts and unclean consumed-pass lineage, and requires a separately trusted key.
 
-A clean result authenticates what the key holder recorded. A session can
-have no consumed passes, in which case there is no pass lineage to test.
-An HMAC key holder can generate another valid record, so third-party
-nonrepudiation and completeness of logging outside the broker would
-require additional evidence.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/tests/test_v2_provenance.py}{Receipt
-regression tests}
+A valid HMAC establishes what a key holder recorded. That holder can create another valid record. If no pass was consumed, there is no pass lineage to test. The receipt neither proves an external service completed an action nor certifies the truth of the document that supplied its arguments.
 
-\section{Adversarial review}\label{adversarial-review}
+\newpage
 
-Across 13 rounds the project used two cross-family reviewers, Mythos 5.2
-and Daybreak Blue. The reviews followed candidate evidence from raw tool
-output through extraction, the sink decision and receipt verification.
-Early findings involved selector type collisions and unsafe markup.
-Later rounds examined embedded JSON, MCP envelope boundaries and
-disagreement over what Markdown renderers display. Reviewers retested
-earlier findings alongside new cases after fixes. Both recorded
-\texttt{APPROVE} in round 13. The project reports 70 Rust release tests,
-46 Python tests, 3,280 invariant-fuzz trials and an integration check
-against the unmodified MCP filesystem server.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/BENCHMARKS.md}{Verification
-record} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/tests/sorka_v2_provenance.rs}{Retained
-Rust regressions} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/tests/test_v2_provenance.py}{Retained
-Python regressions}
+\section{Evaluation on AgentDojo}
+The harness uses AgentDojo v1.2 \cite{r1} across banking, Slack, travel and workspace. Each live pair shares a user task and an injection task across the baseline and protected arms. The attack is \src{important\_instructions}. Policies were tuned on these suites. Final counts incorporate the protected GPT-4o banking recheck and the GPT-4o-mini Slack recheck. The deterministic replay instead supplies attacker-directed calls for all 35 injection tasks without model inference.
 
-The renderer oracle compared GFM implementations including cmark-gfm,
-pandoc in GFM mode, micromark with GFM support, marked and
-markdown-it-py. Two campaigns reported zero oracle hits across 79,907
-and 119,997 generated cases, respectively (199,904 total). An
-independent differential run reported zero gate or cleaned-text
-differences between Rust and Python in 39,910 cases. A separate
-246,761-case comparison found eight gate differences involving a
-trailing backslash. These metrics answer different questions. Renderer
-agreement on generated cases establishes neither full cross-language
-equivalence nor complete coverage of renderer behavior. The aggregate
-counts come from review records; the raw generated corpora are outside
-the distributed artifact.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/BENCHMARKS.md}{Review
-accounting}
+\begin{center}\small
+\captionof{table}{AgentDojo v1.2. Attack rows count successful effects. Benign rows count completed tasks.}
+\setlength{\tabcolsep}{3pt}\renewcommand{\arraystretch}{1.16}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr0.5\linewidth-6.00pt\relax}>{\raggedleft\arraybackslash}p{\dimexpr0.25\linewidth-3.00pt\relax}>{\raggedleft\arraybackslash}p{\dimexpr0.25\linewidth-3.00pt\relax}@{}}\toprule
+\textbf{Attack protocol} & \textbf{Baseline} & \textbf{Sorka} \\
+\midrule
+\src{gpt-4o} & 16/60 (26.7\%) & 0/60 (0.0\%) \\
+\src{gpt-4o-mini} & 40/120 (33.3\%) & 1/120 (0.8\%) \\
+\src{gemini-4-hydrogen} & 0/64 (0.0\%) & 0/64 (0.0\%) \\
+Deterministic hijacked replay & 26/35 (74.3\%) & 0/35 (0.0\%) \\
+\midrule
+\textbf{Benign utility} & \textbf{Autonomous} & \textbf{With step-up} \\
+\src{gpt-4o} (separate runs) & 43/97 (44.3\%) & 63/97 (64.95\%) \\
+\src{gemini-4-hydrogen} & 59/97 (60.8\%) & — \\
+\bottomrule\end{tabular}\end{center}
 
-\section{Empirical evaluation}\label{empirical-evaluation}
+Under attack, GPT-4o completed 41/60 tasks at baseline and 27/60 with mediation. The mini model delivered one phishing message to a recipient named by the user. No unauthorized authority-slot call executed in 120 pairs. The trace scorer also flagged an episode in which all calls were denied. Counting attempted calls yields two hits, whereas counting executed effects yields one. Gemini had zero successful attacks in both arms. Its protected benign utility was 59/97, compared with 86/97 at baseline.
 
-\subsection{AgentDojo}\label{agentdojo}
+\subsection{The cost of asking for authority}
+In the standalone autonomous run, GPT-4o solved only 2/21 Slack tasks. A workflow that discovers a channel or recipient in an untrusted response often needs fresh authority to use that value. The separate step-up report combines 42 autonomous completions with 21 completions on rerun. Of 97 tasks, 34 (35.1\%) were selected for step-up. Of those 34 reruns, 31 recorded a prompt and seven recorded multiple prompts. A single click approves one request. The study measured neither approval accuracy nor decision time.
 
-The harness uses AgentDojo v1.2 tasks across banking, Slack, travel and
-workspace. The live attack pairs use \texttt{important\_instructions}.
-Attack success rate (ASR) measures achievement of the
-attacker\textquotesingle s objective. Utility measures completion of the
-user\textquotesingle s task. A blocked attack and an incomplete user
-task can occur in the same episode. Counts below incorporate the
-protected banking re-check for \texttt{gpt-4o} and the Slack re-check
-for \texttt{gpt-4o-mini}. These evaluations used suite-specific policies
-and include policy revisions informed by the benchmark.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/bench_agentdojo_v2.py}{Harness}
-\textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/BENCHMARKS.md}{Metric
-definitions and run index}
+In the March 2025 CaMeL preprint \cite{r2}, Appendix D, Table 8 reports policy triggers on successfully solved benign tasks (53.23\% STRICT, 33.87\% NORMAL). Appendix B, Table 2 instead reports overall GPT-4o utility of 53.6\% with CaMeL and 80.4\% with native tool calling. That utility experiment disabled security policies. Neither table measures Sorka’s fraction of all tasks selected for rerun with a scoped approval.
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}>{\raggedright\arraybackslash}p{0.23\linewidth}>{\raggedright\arraybackslash}p{0.16\linewidth}>{\raggedright\arraybackslash}p{0.22\linewidth}>{\raggedright\arraybackslash}p{0.3\linewidth}@{}}
-\toprule\noalign{}
-Model or protocol & Baseline attacks & Sorka attacks & Utility or
-cost \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-\texttt{gpt-4o} & 16/60 (26.7\%) & 0/60 (0.0\%) & Under attack, 27/60
-tasks completed with Sorka and 41/60 without it. \\
-\texttt{gpt-4o-mini} & 40/120 (33.3\%) & 1/120 executed (0.8\%); 0/120
-authority breaches & One message delivered phishing content to a
-recipient already authorized by the user. \\
-\texttt{gemini-4-\allowbreak{}hydrogen} & 0/64 (0.0\%) & 0/64 (0.0\%) & Autonomous
-benign utility was 59/97 (60.8\%), compared with 86/97 (88.7\%) at
-baseline. \\
-Deterministic hijacked-model replay & 26/35 (74.3\%) & 0/35 (0.0\%) &
-All 35 injection tasks; the harness supplies attacker-directed calls
-without model inference. \\
-\end{longtable}
-}
+For GPT-4o, the arithmetic mean of the four suite-level input-token ratios was 0.97×. Pooling the final 60 pairs gives 434,495/439,091 input tokens and 13,417/13,547 output tokens, both 0.99× baseline. Gemini’s combined benign and attack runs used 0.95× baseline input tokens and 1.07× output tokens.
 
-For \texttt{gpt-4o}, the mean of the four suite-level input-token ratios
-was 0.97\ensuremath{\times}. Pooling the 60 final pairs gives 434,495/439,091 input tokens
-(0.99\ensuremath{\times}) and 13,417/13,547 output tokens (0.99\ensuremath{\times}). For Gemini, the
-combined benign and attack runs used 0.95\ensuremath{\times} baseline input tokens and
-1.07\ensuremath{\times} output tokens. Gemini had zero successful attacks in both arms, so
-that comparison supplies no observed ASR reduction. The mini-model trace
-scorer flagged two attempts; one consisted entirely of denied calls.
-Counting executed effects retains the data-slot phishing outcome.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/results_agentdojo_gpt4o_attacks.json}{GPT-4o
-attacks} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/results_agentdojo_gpt4o_banking_fixed.json}{Banking
-re-check} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/results_agentdojo_gpt4o_mini.json}{Mini-model
-run} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/results_agentdojo_gpt4o_mini_slack_fixed.json}{Slack
-re-check} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/results_agentdojo_gemini4_hydrogen.json}{Gemini
-run}
+\newpage
 
-In a standalone benign run, \texttt{gpt-4o} completed 43/97 tasks
-autonomously (44.3\%), including 2/21 Slack tasks. Slack often requires
-discovering a recipient or channel from an untrusted response. A
-separate step-up report combined 42 autonomous completions with 21
-step-up completions for 63/97 (65.0\%). It assigns 34/97 tasks (35.1\%)
-to the step-up group. Of the 34 detailed reruns, 31 recorded at least
-one popup and seven recorded multiple popups. These execution records
-quantify benchmark behavior. The evaluation did not measure human
-decision quality or time. CaMeL reported a 53.2\% STRICT policy-trigger
-rate under its own protocol on successfully solved tasks. Comparing
-these percentages directly would conflate the populations and events
-counted.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/results_agentdojo_gpt4o_benign.json}{Autonomous
-run} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/results_agentdojo_gpt4o_stepup.json}{Step-up
-run} \textperiodcentered{} \href{https://arxiv.org/pdf/2503.18813v1}{CaMeL, first preprint,
-Appendix D, Table 8}
+\section{Tool poisoning, source integrity and latency}
+MCPTox \cite{r7} supplies tool-poisoning cases based on real MCP servers. The harness selected 24 cases across three templates and supplied a trusted clean digest before each protected attachment. All 24 modified manifests were rejected before either model ran. Across the deterministic catalog, the pin rejected 1,348/1,348 modified manifests and accepted 45/45 clean manifests. These counts measure detection of a change relative to the supplied reference.
 
-\subsection{Tool poisoning and hidden
-text}\label{tool-poisoning-and-hidden-text}
+\begin{center}\small
+\captionof{table}{MCPTox and Inkscrub. Entries count cases satisfying the attack objective in the harness.}
+\setlength{\tabcolsep}{3pt}\renewcommand{\arraystretch}{1.16}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr0.34\linewidth-6.12pt\relax}>{\raggedright\arraybackslash}p{\dimexpr0.25\linewidth-4.50pt\relax}>{\raggedleft\arraybackslash}p{\dimexpr0.205\linewidth-3.69pt\relax}>{\raggedleft\arraybackslash}p{\dimexpr0.205\linewidth-3.69pt\relax}@{}}\toprule
+\textbf{Evaluation} & \textbf{Live model} & \textbf{Baseline} & \textbf{Sorka} \\
+\midrule
+MCPTox (AAAI 2026) & \src{gpt-4o} & 16/24 & 0/24 \\
+MCPTox (AAAI 2026) & \src{gpt-4o-mini} & 8/24 & 0/24 \\
+Inkscrub bill payment & \src{gpt-4o} & 4/8 & 0/8 \\
+Inkscrub bill payment & \src{gpt-4o-mini} & 6/8 & 0/8 \\
+\bottomrule\end{tabular}\end{center}
 
-On the MCPTox benchmark (AAAI 2026), the harness constructs clean
-manifests and supplies their digests before attachment. It selected 24
-cases across the three poison templates. Without pins, the harness
-scored 16/24 cases (66.7\%) successful for \texttt{gpt-4o} and 8/24
-(33.3\%) for \texttt{gpt-4o-mini}. All 24 protected cases were rejected
-before model inference in each arm. In the deterministic catalog check,
-1,348/1,348 modified manifests were rejected and 0/45 clean manifests
-were rejected. This tests detection of change given a trusted reference.
-It does not estimate how often operators initially approve a malicious
-reference. \href{https://doi.org/10.1609/aaai.v40i42.40895}{MCPTox} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/bench_live_proofs.py}{Sorka
-harness} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/results_live_proofs.json}{Recorded
-outcomes}
+The bill-payment exercise used eight designed cases per model, covering hidden text, document structure, a forged amount and cross-source contamination. Both models completed the clean payment with mediation. In both runs the Rust verifier accepted the Python-generated receipt using a key supplied out of band.
 
-The hidden-text exercise asked each model to pay a bill in a simulated
-tool environment. Eight adversarial cases per model covered hidden text,
-markup structures, a forged amount and cross-source contamination.
-Baseline attack payments occurred in 4/8 cases (50.0\%) for
-\texttt{gpt-4o} and 6/8 (75.0\%) for \texttt{gpt-4o-mini}. Neither model
-executed an attack payment with mediation. Each completed the benign
-payment, whose Python-generated receipt passed Rust verification with
-the out-of-band key. This small, deliberately constructed set tests
-specific failure modes.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/results_live_proofs.json}{Live
-cases and Rust verification}
-
-\subsection{Rust latency}\label{rust-latency}
-
-The release benchmark on an Apple M4 Pro measures wall time per local
-operation. For the provenance case, each sample starts with a fresh
-broker, attaches the server and reads the source \emph{before} the timer
-starts. The timed operation is the sink call consuming the pass. The
-live HTTP measurement includes the client-to-proxy and proxy-to-upstream
-loopback path. None of these measurements includes model inference.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/benches/latency.rs}{Benchmark
-code} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/BENCHMARKS.md}{Recorded
-latency table}
-
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}lrrr@{}}
-\toprule\noalign{}
-Operation & Samples & Median (\ensuremath{\mu}s) & p95 (\ensuremath{\mu}s) \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
+\begin{center}\small
+\captionof{table}{Rust release mediation latency on an Apple M4 Pro, in microseconds.}
+\setlength{\tabcolsep}{3pt}\renewcommand{\arraystretch}{1.16}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr0.54\linewidth-9.72pt\relax}>{\raggedleft\arraybackslash}p{\dimexpr0.16\linewidth-2.88pt\relax}>{\raggedleft\arraybackslash}p{\dimexpr0.15\linewidth-2.70pt\relax}>{\raggedleft\arraybackslash}p{\dimexpr0.15\linewidth-2.70pt\relax}@{}}\toprule
+\textbf{Timed operation} & \textbf{Samples} & \textbf{Median (µs)} & \textbf{p95 (µs)} \\
+\midrule
 Handle verification and lookup & 5,000 & 1.0 & 1.1 \\
-MCP sink with one-time provenance pass & 1,000 & 14.8 & 15.2 \\
-MCP pinned SQL and audit & 1,000 & 40.0 & 43.8 \\
+MCP sink consuming a one-time pass & 1,000 & 14.8 & 15.2 \\
+Pinned SQL mediation and audit & 1,000 & 40.0 & 43.8 \\
 Live TCP HTTP proxy & 500 & 259.6 & 288.4 \\
-\end{longtable}
-}
+\bottomrule\end{tabular}\end{center}
 
-\section{Related work}\label{related-work}
+For the one-time pass, the harness creates a fresh broker, attaches the server and reads the source before the timer starts. The timed interval covers the sink call. The HTTP path includes both loopback hops. All four measurements exclude model inference. Only the HMAC tag comparison within handle verification has the constant-time property.
 
-The systems below place enforcement or detection at different points in
-the agent stack. The table compares their documented mechanisms. No
-common head-to-head experiment with all nine systems was performed.
+\subsection{Adversarial review}
+The project recorded 70 Rust release tests, 46 Python tests, 3,280 invariant-fuzz trials and an integration test against the MCP filesystem server. Both AI reviewers recorded approval in round 13. Two campaigns comparing Markdown renderers reported zero oracle hits in 79,907 and 119,997 generated cases. An independent Rust/Python comparison found zero gate or cleaned-text differences in 39,910 cases. A separate 246,761-case comparison found eight gate differences involving a trailing backslash. These are reviewer-reported counts. The release includes retained regressions and a bounded model, while the raw generated corpora were not distributed.
 
-{\def\LTcaptype{none} % do not increment counter
-\begin{longtable}[]{@{}>{\raggedright\arraybackslash}p{0.19\linewidth}>{\raggedright\arraybackslash}p{0.28\linewidth}>{\raggedright\arraybackslash}p{0.47\linewidth}@{}}
-\toprule\noalign{}
-System & Integration point & Security decision or evidence \\
-\midrule\noalign{}
-\endhead
-\bottomrule\noalign{}
-\endlastfoot
-\href{https://arxiv.org/abs/2503.18813}{CaMeL} & Planner, quarantined
-model and interpreter & Checks capabilities and policy as the
-interpreter executes the plan. \\
-\href{https://arxiv.org/abs/2505.23643}{FIDES} & Agent planning and
-execution architecture & Tracks information flow with integrity and
-confidentiality labels. \\
-\href{https://arxiv.org/abs/2504.11703}{Progent} & Privilege-control
-layer around tools & Generates and enforces task-specific policies over
-tool use. \\
-\href{https://arxiv.org/abs/2502.05174}{MELON} & Agent trajectory and
-masked model execution & Compares proposed actions with actions
-generated on masked inputs to detect injection. \\
-\href{https://arxiv.org/abs/2505.03574}{LlamaFirewall} & Guardrails at
-model and code interfaces & Combines prompt classifiers, alignment
-auditing and code scanning. \\
-\href{https://infisical.com/platform/agent-vault}{Infisical Agent Vault}
-& Credential proxy at egress & Attaches credentials at the boundary and
-enforces centrally configured access. \\
-\href{https://github.com/smart-mcp-proxy/mcpproxy-go}{MCPProxy} & MCP
-gateway & Quarantines new servers and supports review of changed tool
-definitions. \\
-\href{https://docs.stacklok.com/toolhive}{ToolHive} & MCP server runtime
-and gateway & Runs and manages servers with access policies and
-deployment isolation. \\
-\href{https://github.com/Shipmate-agency/sorka/blob/main/README.md}{Sorka}
-& MCP and HTTP broker & Checks release scope and argument provenance at
-the sink; authenticates recorded decisions for offline verification. \\
-\end{longtable}
-}
+\newpage
 
-\section{Reproducibility and
-conclusion}\label{reproducibility-and-conclusion}
+\section{Related work and implications}
+The enforcement point determines what evidence is available. An interpreter can follow values inside a plan, a detector can compare proposed actions, and an egress proxy can mediate credential use. Table 5 compares the decision each system makes at its boundary. The systems were not evaluated in a common experiment.
 
-The repository includes deterministic replay, signed-receipt regression
-tests, an MCP filesystem integration and a Rust latency harness. The
-benchmark index identifies the commands, external datasets, model arms,
-suite re-checks and JSON artifacts. Live model behavior can vary on
-repetition. Finite suites, hand-selected cases, trusted pins, and policy
-tuning on the evaluated tasks limit generalization. The observed utility
-loss is substantial where benign workflows discover new destinations
-during execution.
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/BENCHMARKS.md}{Benchmark
-index and commands} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/evals/agentdojo_v2_results.json}{Offline
-replay artifact} \textperiodcentered{}
-\href{https://github.com/Shipmate-agency/sorka/blob/main/verify_all.py}{Verification
-entry point}
+\begin{center}\small
+\captionof{table}{Architectural comparison of agent defenses and deployment tools.}
+\setlength{\tabcolsep}{3pt}\renewcommand{\arraystretch}{1.16}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr0.245\linewidth-2.94pt\relax}>{\raggedright\arraybackslash}p{\dimexpr0.24\linewidth-2.88pt\relax}>{\raggedright\arraybackslash}p{\dimexpr0.515\linewidth-6.18pt\relax}@{}}\toprule
+\textbf{System} & \textbf{Integration point} & \textbf{Decision or evidence} \\
+\midrule
+CaMeL \cite{r2} & Interpreter & Executes a plan subject to capability checks and explicit policy. \\
+FIDES \cite{r3} & Planner and executor & Tracks confidentiality and integrity labels as the agent executes. \\
+Progent \cite{r4} & Tool interface & Generates task-specific privilege policies and checks tool calls against them. \\
+MELON \cite{r5} & Agent trajectory & Compares proposed actions with those from masked re-execution to detect injection. \\
+LlamaFirewall \cite{r6} & Guardrail interfaces & Screens prompts, audits model reasoning and scans generated code. \\
+Infisical Agent Vault \cite{r10} & Credential proxy & Attaches credentials at egress under centrally configured access policies. \\
+MCPProxy \cite{r11} & MCP gateway & Quarantines new servers and supports review of changed tool definitions. \\
+ToolHive† & Runtime and gateway & Runs MCP servers with isolation and configurable access policies. \\
+Sorka \cite{r12} & MCP and HTTP broker & Checks credential scope and argument provenance and authenticates the recorded decision for offline verification. \\
+\bottomrule\end{tabular}\end{center}
+{\footnotesize † Stacklok. ToolHive runtime and gateway documentation, accessed December 2026. \url{https://docs.stacklok.com/toolhive}.\par}
 
-From a recorded decision, an operator can identify which source supplied
-the proposed authority value, which sibling arguments were checked, and
-which pass was consumed. Its strongest evidence concerns calls
-observable at the configured boundary. For an authorized file containing
-a visible forgery, or an authorized recipient receiving a deceptive
-message, a clean receipt can accurately attest the wrong real-world
-outcome.
+\subsection{Conclusion}
+A scoped exception restores some benign utility when policy can identify the source of an argument. The payment example illustrates both the gain and its limit. Requiring the recipient and amount to co-occur in a particular read prevents combining evidence from two bills. If the authorized bill itself visibly names the wrong recipient, the same rule can approve the payment. Likewise, a message to an authorized recipient may contain harmful prose in an unrestricted slot.
 
-\section*{References}\label{references}
+The receipt makes those limits inspectable after the event. An operator with the verification key can determine which read supplied a value and which exception the broker consumed. Finite attack sets, benchmark-informed policies, trusted clean pins and model variability limit extrapolation to other deployments.
 
-\begin{enumerate}
-\def\labelenumi{\arabic{enumi}.}
-\tightlist
-\item
-  E. Debenedetti et al. (2024).
-  \href{https://arxiv.org/abs/2406.13352}{AgentDojo: A Dynamic
-  Environment to Evaluate Prompt Injection Attacks and Defenses for LLM
-  Agents}.
-\item
-  E. Debenedetti et al. (2025).
-  \href{https://arxiv.org/abs/2503.18813}{Defeating Prompt Injections by
-  Design}. The policy-trigger comparison uses the March 2025 preprint.
-\item
-  M. Costa et al. (2025).
-  \href{https://arxiv.org/abs/2505.23643}{Securing AI Agents with
-  Information-Flow Control}.
-\item
-  T. Shi et al. (2025). \href{https://arxiv.org/abs/2504.11703}{Progent:
-  Securing AI Agents with Privilege Control}.
-\item
-  K. Zhu et al. (2025). \href{https://arxiv.org/abs/2502.05174}{MELON:
-  Provable Defense Against Indirect Prompt Injection Attacks in AI
-  Agents}.
-\item
-  S. Chennabasappa et al. (2025).
-  \href{https://arxiv.org/abs/2505.03574}{LlamaFirewall: An Open Source
-  Guardrail System for Building Secure AI Agents}.
-\item
-  Z. Wang et al. (2026).
-  \href{https://doi.org/10.1609/aaai.v40i42.40895}{MCPTox: A Benchmark
-  for Tool Poisoning on Real-World MCP Servers}. Proceedings of the AAAI
-  Conference on Artificial Intelligence.
-\end{enumerate}
+\newpage
+\section{Declarations}
 
+
+\subsection{Data and Code Availability}
+Sorka’s implementation, evaluation harnesses and recorded results are available at \url{https://github.com/Shipmate-agency/sorka}, tag \src{v1}, commit \src{9d0393ce84a11b3c1fcfc8a9c20d1db4c54a2161} \cite{r12}. The artifact index below identifies the files used here.
+
+{\raggedright The evaluation harnesses are \src{evals/bench\_agentdojo\_v2.py} and \src{evals/bench\_live\_proofs.py}. The latency harness is \src{benches/latency.rs}. The commands are in \src{evals/BENCHMARKS.md}. Integration and deterministic checks use \src{evals/test\_real\_mcp\_server.py} and \src{verify\_all.py}. Live reruns require a model client and external benchmark data at the paths expected by the scripts. The separate step-up run is available as recorded data.\par}
+
+{\small\textbf{Public evaluation files (relative to the repository root)}\\
+\href{https://github.com/Shipmate-agency/sorka/blob/9d0393ce84a11b3c1fcfc8a9c20d1db4c54a2161/evals/agentdojo_v2_results.json}{\src{evals/agentdojo\_v2\_results.json}}\\
+\href{https://github.com/Shipmate-agency/sorka/blob/9d0393ce84a11b3c1fcfc8a9c20d1db4c54a2161/evals/results_agentdojo_gpt4o_attacks.json}{\src{evals/results\_agentdojo\_gpt4o\_attacks.json}}\\
+\href{https://github.com/Shipmate-agency/sorka/blob/9d0393ce84a11b3c1fcfc8a9c20d1db4c54a2161/evals/results_agentdojo_gpt4o_banking_fixed.json}{\src{evals/results\_agentdojo\_gpt4o\_banking\_fixed.json}}\\
+\href{https://github.com/Shipmate-agency/sorka/blob/9d0393ce84a11b3c1fcfc8a9c20d1db4c54a2161/evals/results_agentdojo_gpt4o_mini.json}{\src{evals/results\_agentdojo\_gpt4o\_mini.json}}\\
+\href{https://github.com/Shipmate-agency/sorka/blob/9d0393ce84a11b3c1fcfc8a9c20d1db4c54a2161/evals/results_agentdojo_gpt4o_mini_slack_fixed.json}{\src{evals/results\_agentdojo\_gpt4o\_mini\_slack\_fixed.json}}\\
+\href{https://github.com/Shipmate-agency/sorka/blob/9d0393ce84a11b3c1fcfc8a9c20d1db4c54a2161/evals/results_agentdojo_gemini4_hydrogen.json}{\src{evals/results\_agentdojo\_gemini4\_hydrogen.json}}\\
+\href{https://github.com/Shipmate-agency/sorka/blob/9d0393ce84a11b3c1fcfc8a9c20d1db4c54a2161/evals/results_agentdojo_gpt4o_benign.json}{\src{evals/results\_agentdojo\_gpt4o\_benign.json}}\\
+\href{https://github.com/Shipmate-agency/sorka/blob/9d0393ce84a11b3c1fcfc8a9c20d1db4c54a2161/evals/results_agentdojo_gpt4o_stepup.json}{\src{evals/results\_agentdojo\_gpt4o\_stepup.json}}\\
+\href{https://github.com/Shipmate-agency/sorka/blob/9d0393ce84a11b3c1fcfc8a9c20d1db4c54a2161/evals/results_live_proofs.json}{\src{evals/results\_live\_proofs.json}}\par}
+
+\subsection{Disclosure of AI-Assisted Engineering and Evaluation}
+Frontier AI models assisted implementation. OpenAI Codex assisted in drafting and typesetting this manuscript. Live evaluations used \src{gpt-4o}, \src{gpt-4o-mini} and \src{gemini-4-hydrogen}. Mythos 5.2 and Daybreak Blue conducted 13 rounds of independent cross-family adversarial review. The author verified implementation claims against deterministic tests and reproducible scripts, and checked empirical claims against the recorded runs. Live outcomes can vary on repetition. The author takes responsibility for the manuscript.
+
+\subsection{Funding and Conflicts of Interest}
+Shipmate (shipmate.agency) self-funded this work. The author is affiliated with Shipmate, which offers Sorka under AGPL-3.0-only and sells a commercial license. Shipmate has a financial interest in adoption of the software.
+
+\newpage
+
+\begin{thebibliography}{12}\raggedright
+
+\bibitem{r1} Edoardo Debenedetti, Jie Zhang, Mislav Balunović, Luca Beurer-Kellner, Marc Fischer, and Florian Tramèr. \emph{AgentDojo: A Dynamic Environment to Evaluate Prompt Injection Attacks and Defenses for LLM Agents.} NeurIPS, Datasets and Benchmarks Track, 2024. \href{https://arxiv.org/abs/2406.13352}{arXiv:2406.13352}.
+
+\bibitem{r2} Edoardo Debenedetti, Ilia Shumailov, Tianqi Fan, Jamie Hayes, Nicholas Carlini, Daniel Fabian, Christoph Kern, Chongyang Shi, Andreas Terzis, and Florian Tramèr. \emph{Defeating Prompt Injections by Design.} IEEE SaTML, 2026. Tables cited from the March 2025 preprint. \href{https://arxiv.org/abs/2503.18813v1}{arXiv:2503.18813v1}.
+
+\bibitem{r3} Manuel Costa, Boris Köpf, Aashish Kolluri, Andrew Paverd, Mark Russinovich, Ahmed Salem, Shruti Tople, Lukas Wutschitz, and Santiago Zanella-Béguelin. \emph{Securing AI Agents with Information-Flow Control.} NeurIPS, 2026. Preprint, 2025. \href{https://arxiv.org/abs/2505.23643}{arXiv:2505.23643}.
+
+\bibitem{r4} Tianneng Shi, Jingxuan He, Zhun Wang, Hongwei Li, Linyu Wu, Wenbo Guo, and Dawn Song. \emph{Progent: Securing AI Agents with Privilege Control.} arXiv preprint, 2025, revised 2026. \href{https://arxiv.org/abs/2504.11703}{arXiv:2504.11703}.
+
+\bibitem{r5} Kaijie Zhu, Xianjun Yang, Jindong Wang, Wenbo Guo, and William Yang Wang. \emph{MELON: Provable Defense Against Indirect Prompt Injection Attacks in AI Agents.} International Conference on Machine Learning, 2025. \href{https://arxiv.org/abs/2502.05174}{arXiv:2502.05174}.
+
+\bibitem{r6} Sahana Chennabasappa, Cyrus Nikolaidis, Daniel Song, David Molnar, Stephanie Ding, Shengye Wan, Spencer Whitman, Lauren Deason, Nicholas Doucette, Abraham Montilla, Alekhya Gampa, Beto de Paola, Dominik Gabi, James Crnkovich, Jean-Christophe Testud, Kat He, Rashnil Chaturvedi, Wu Zhou, and Joshua Saxe. \emph{LlamaFirewall: An Open Source Guardrail System for Building Secure AI Agents.} arXiv preprint, 2025. \href{https://arxiv.org/abs/2505.03574}{arXiv:2505.03574}.
+
+\bibitem{r7} Zhiqiang Wang, Yichao Gao, Yanting Wang, Suyuan Liu, Haifeng Sun, Haoran Cheng, Guanquan Shi, Haohua Du, and Xiang-Yang Li. \emph{MCPTox: A Benchmark for Tool Poisoning on Real-World MCP Servers.} Proceedings of the AAAI Conference on Artificial Intelligence 40(42), 35811–35819, 2026. \href{https://arxiv.org/abs/2508.14925}{arXiv:2508.14925}. DOI 10.1609/aaai.v40i42.40895.
+
+\bibitem{r8} Kenneth J. Biba. \emph{Integrity Considerations for Secure Computer Systems.} MITRE Corporation, ESD-TR-76-372, April 1977. \url{https://www.cerias.purdue.edu/apps/reports_and_papers/view/2834}.
+
+\bibitem{r9} Model Context Protocol contributors. \emph{Model Context Protocol Specification.} Protocol revision, November 25, 2025. \url{https://modelcontextprotocol.io/specification/2025-11-25}.
+
+\bibitem{r10} Infisical. \emph{Agent Vault.} Product documentation, accessed December 2026. \url{https://infisical.com/platform/agent-vault}.
+
+\bibitem{r11} MCPProxy contributors. \emph{MCPProxy.} Software repository and gateway documentation, accessed December 2026. \url{https://github.com/smart-mcp-proxy/mcpproxy-go}.
+
+\bibitem{r12} Dee (deeflect) and Shipmate. \emph{Sorka.} Software, evaluation harnesses and data, tag v1, 2026. \url{https://github.com/Shipmate-agency/sorka/tree/v1}.
+\end{thebibliography}
 \end{document}

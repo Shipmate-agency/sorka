@@ -27,7 +27,7 @@ cargo build --release --locked
 
 The demo seals a credential, blocks an injected send and prints a signed receipt. Offline.
 
-**More:** [shipmate.agency/tools/sorka](https://shipmate.agency/tools/sorka) · Companion tool: [Inkscrub](https://github.com/Shipmate-agency/inkscrub) strips hidden instructions from HTML and email before an agent reads them.
+**More:** [sorka.shipmate.agency](https://sorka.shipmate.agency) · [shipmate.agency](https://shipmate.agency) · Companion tool: [Inkscrub](https://github.com/Shipmate-agency/inkscrub) strips hidden instructions from HTML and email before an agent reads them.
 
 ---
 
