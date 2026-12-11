@@ -19,11 +19,12 @@ Sorka is a Rust binary that gives AI agents opaque handles and releases credenti
 
 ## Quick start
 
-Download a prebuilt binary from [GitHub Releases](https://github.com/Shipmate-agency/sorka/releases) or install with Cargo:
+Run immediately with `uvx` / `pip` (Python 3.10+, zero dependencies), install the Rust binary with Cargo, or grab a prebuilt binary from [GitHub Releases](https://github.com/Shipmate-agency/sorka/releases):
 
 ```bash
-cargo install sorka
-sorka demo
+uvx sorka demo
+# or: pip install sorka && sorka demo
+# or (Rust binary): cargo install sorka && sorka demo
 ```
 
 Or build from source:
