@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sorka"
+version = "1.0.0"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE", "NOTICE", "TRADEMARK.md", "COMMERCIAL-LICENSE.md"]
+description = "Sorka by Shipmate: sealed credentials and policy mediation for HTTP and MCP"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+sorka = "sorka.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sorka"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

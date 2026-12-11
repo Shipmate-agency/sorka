@@ -1,0 +1,2053 @@
+"""Core VeilCap v0.3 Trusted Membrane: enforces Invariants I1-I6 across MCP JSON-RPC and HTTP."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import ipaddress
+import json
+import re
+import socket
+import ssl
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from .audit import AuditLedger
+from .canonical import (
+    CanonicalParseError,
+    CanonicalURL,
+    GrammarBreakoutError,
+    canonical_json_bytes,
+    canonicalize_headers,
+    canonicalize_hostname,
+    normalize_to_json_ast,
+    parse_canonical_json,
+    parse_canonical_url,
+    unseal_http_header_value,
+    unseal_json_ast,
+    unseal_query_pairs,
+)
+from .endorse import EndorsementCallback, EndorsementGrant, EndorsementLedger, EndorsementRequest
+from .lattice import (
+    CellKind,
+    Integrity,
+    Label,
+    Policy,
+    ScopePredicate,
+    SinkSpec,
+    _path_has_prefix,
+)
+from .reflection import (
+    _build_needle_map,
+    _contains_reflection,
+    seal_response_form,
+    seal_response_object,
+    seal_response_text,
+)
+from .store import (
+    DEFAULT_AGENT_ID,
+    HANDLE_RE,
+    DelegationError,
+    HandleVerificationError,
+    OracleBudgetError,
+    SealedCell,
+    SealedStore,
+)
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_METADATA_HOSTNAMES = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "instance-data",
+    }
+)
+
+
+def _is_metadata_or_link_local(host: str) -> bool:
+    """Return True if host is a cloud metadata endpoint or link-local SSRF address (R4-08)."""
+    h = host.strip().strip("[]").lower().rstrip(".")
+    if h in _METADATA_HOSTNAMES or h.endswith(".internal"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip.is_link_local or ip.is_multicast or ip.is_unspecified or str(ip) == "fd00:ec2::254"
+    except ValueError:
+        return False
+_ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+_BODY_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_MAX_DECOMPRESSED_BYTES = 10 * 1024 * 1024  # 10 MiB decompression-bomb cap
+
+
+class VeilCapError(Exception):
+    """Structured fail-closed security violation raised by the VeilCap membrane."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+        self.message = message
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disable automatic 3xx redirect following inside the Broker TCB (fixes R1-06).
+
+    Any 3xx response is returned (with reflection-quarantined headers) to untrusted plane U,
+    forcing follow-up requests to re-enter full VeilCap policy mediation.
+    """
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        return None
+
+
+@dataclass
+class MCPServerBinding:
+    server_id: str
+    list_tools: Callable[[], list[dict[str, Any]]]
+    call_tool: Callable[[str, dict[str, Any]], Any]
+    trusted_manifest: bool = True
+
+
+@dataclass
+class AuditEvent:
+    boundary: str
+    target: str
+    decision: str
+    code: str
+    detail: str
+
+
+class VeilCapBroker:
+    """Trusted Computing Base (TCB) broker mediating all interactions of untrusted plane U."""
+
+    def __init__(
+        self,
+        policy: Policy,
+        session_id: str | None = None,
+        *,
+        upstream_cafile: str | Path | None = None,
+        endorsement_handler: EndorsementCallback | None = None,
+        audit_signing_key: bytes | None = None,
+    ) -> None:
+        self.policy = policy
+        self._lock = threading.RLock()
+        self.store = SealedStore(session_id=session_id)
+        self._agent_integrity: dict[str, Integrity] = {DEFAULT_AGENT_ID: Integrity.TRUSTED}
+        self.audit_log: list[AuditEvent] = []
+        self.audit_ledger = AuditLedger(
+            session_id=self.store.session_id,
+            signing_key=audit_signing_key,
+            secret_values_provider=self._secret_values_for_audit_scrub,
+        )
+        self.upstream_cafile: str | None = str(upstream_cafile) if upstream_cafile is not None else None
+        self.endorsements = EndorsementLedger(session_id=self.store.session_id, session_key=self.store._key)
+        self._endorsement_handler: EndorsementCallback | None = endorsement_handler
+
+        # Invariant I6: Full-manifest cryptographic MCP tool pinning (fixes R1-07)
+        # tool_name -> (server_id, pinned_sha256_digest)
+        self._pinned_tools: dict[str, tuple[str, str]] = {}
+        # server_id -> sha256(canonical_json(sorted_tools))
+        self._pinned_manifests: dict[str, str] = {}
+        self._servers: dict[str, MCPServerBinding] = {}
+        self._host_resolution_cache: dict[tuple[str, int], str] = {}
+        # Verified TLS 1.2+ upstream SSL context (fails closed on untrusted/mismatched upstream certs!)
+        self._upstream_ssl_ctx = ssl.create_default_context(cafile=self.upstream_cafile)
+        self._upstream_ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._upstream_ssl_ctx.verify_mode = ssl.CERT_REQUIRED
+        self._upstream_ssl_ctx.check_hostname = True
+        # Pre-built non-redirecting, proxy-bypassing opener for Broker upstream calls
+        self._http_opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=self._upstream_ssl_ctx),
+        )
+
+    @property
+    def context_integrity(self) -> Integrity:
+        with self._lock:
+            return self._agent_integrity.get(DEFAULT_AGENT_ID, Integrity.TRUSTED)
+
+    @context_integrity.setter
+    def context_integrity(self, value: Integrity) -> None:
+        with self._lock:
+            self._agent_integrity[DEFAULT_AGENT_ID] = value
+
+    def get_agent_integrity(self, agent_id: str = DEFAULT_AGENT_ID) -> Integrity:
+        with self._lock:
+            return self._agent_integrity.get(agent_id, Integrity.TRUSTED)
+
+    def _secret_values_for_audit_scrub(self) -> list[bytes]:
+        # Scrub ALL confidential cells (both SECRET and confidential DATA) from audit ledgers/receipts (R4-03)
+        return [
+            c.value
+            for c in self.store.all_cells()
+            if c.kind == CellKind.SECRET or bool(c.label.confidentiality)
+        ]
+
+    def export_receipt(
+        self,
+        receipt_path: str | Path,
+        *,
+        ledger_path: str | Path | None = None,
+        html_path: str | Path | None = None,
+        key_path: str | Path | None = None,
+    ) -> dict[str, Path]:
+        """Export signed JSON receipt, printable HTML summary, hash-chained JSONL ledger, and key file."""
+        with self._lock:
+            any_untrusted = any(i == Integrity.UNTRUSTED for i in self._agent_integrity.values())
+        return self.audit_ledger.export_receipt_bundle(
+            receipt_path,
+            profile=self.policy.profile.value,
+            final_context_integrity="UNTRUSTED" if any_untrusted else "TRUSTED",
+            ledger_path=ledger_path,
+            html_path=html_path,
+            key_path=key_path,
+        )
+
+    def _taint_agent(self, agent_id: str, integrity: Integrity) -> None:
+        with self._lock:
+            cur = self._agent_integrity.get(agent_id, Integrity.TRUSTED)
+            new_val = cur.meet(integrity)
+            self._agent_integrity[agent_id] = new_val
+            changed = new_val != cur and new_val == Integrity.UNTRUSTED
+        if changed:
+            self.audit_ledger.append(
+                event_type="BIBA_TAINT",
+                boundary="membrane",
+                target=agent_id,
+                decision="TAINT",
+                code="I3_BIBA_TAINT",
+                detail=f"agent={agent_id} transitioned {cur.name}->{new_val.name}",
+                agent_id=agent_id,
+                meta={"from": cur.name, "to": new_val.name},
+            )
+
+    @property
+    def endorsement_callback(self) -> EndorsementCallback | None:
+        return self._endorsement_handler
+
+    @endorsement_callback.setter
+    def endorsement_callback(self, handler: EndorsementCallback | None) -> None:
+        self._endorsement_handler = handler
+
+    def for_agent(self, agent_id: str) -> "SubagentSession":
+        """Return a principal-bound SubagentSession view enforcing agent_id across MCP, HTTP, and delegation."""
+        return SubagentSession(self, agent_id)
+
+    def spawn_agent(self, parent_agent: str, child_agent: str) -> "SubagentSession":
+        """Spawn a child subagent inheriting its parent's monotonic integrity level (fixes R3-08)."""
+        parent_integ = self.get_agent_integrity(parent_agent)
+        self._taint_agent(child_agent, parent_integ)
+        return SubagentSession(self, child_agent)
+
+    # ------------------------------------------------------------------
+    # v0.6 Cross-Agent Cryptographic Handle Attenuation & Revocation
+    # ------------------------------------------------------------------
+
+    def delegate_handle(
+        self,
+        parent_handle: str,
+        *,
+        from_agent: str = DEFAULT_AGENT_ID,
+        to_agent: str,
+        requested_scope: ScopePredicate | None = None,
+        extra_confidentiality: frozenset[str] = frozenset(),
+        requested_confidentiality: frozenset[str] | None = None,
+        requested_kind: CellKind | None = None,
+        max_uses: int | None = None,
+        ttl_seconds: float | None = None,
+        max_depth: int | None = None,
+        oracle_budget_bits: int | None = None,
+    ) -> str:
+        """Mint an attenuated child handle from `from_agent` to `to_agent` with confused-deputy defense."""
+        with self._lock:
+            from_integ = self.get_agent_integrity(from_agent)
+            try:
+                parent_cell = self.store.verify_and_get(parent_handle, agent_id=from_agent)
+            except HandleVerificationError as exc:
+                self._deny("delegate", f"{from_agent}->{to_agent}", "I1_INVALID_HANDLE", str(exc))
+            except DelegationError as exc:
+                self._deny("delegate", f"{from_agent}->{to_agent}", exc.code, exc.message)
+
+            # Confused-deputy defense: an UNTRUSTED agent cannot delegate Secret credentials to another agent!
+            if from_integ == Integrity.UNTRUSTED and parent_cell.kind == CellKind.SECRET:
+                self._deny(
+                    "delegate",
+                    f"{from_agent}->{to_agent}",
+                    "I7_UNTRUSTED_SECRET_DELEGATION",
+                    f"untrusted agent {from_agent!r} cannot delegate Secret handle to {to_agent!r}",
+                )
+
+            try:
+                child = self.store.delegate(
+                    parent_handle,
+                    from_agent=from_agent,
+                    to_agent=to_agent,
+                    requested_scope=requested_scope,
+                    extra_confidentiality=extra_confidentiality,
+                    requested_confidentiality=requested_confidentiality,
+                    requested_kind=requested_kind,
+                    max_uses=max_uses,
+                    ttl_seconds=ttl_seconds,
+                    max_depth=max_depth,
+                    oracle_budget_bits=oracle_budget_bits,
+                    context_integrity=from_integ,
+                )
+            except HandleVerificationError as exc:
+                self._deny("delegate", f"{from_agent}->{to_agent}", "I1_INVALID_HANDLE", str(exc))
+            except DelegationError as exc:
+                self._deny("delegate", f"{from_agent}->{to_agent}", exc.code, exc.message)
+
+            # Monotonic Biba propagation onto newly spawned/downward subagents prevents confused-deputy
+            # laundering (MA-07), while NEVER allowing an UNTRUSTED non-root peer to unilaterally push-taint
+            # an already-existing TRUSTED principal (root OR peer coordinator, fixes R3-08 & R4-12!).
+            to_existing_trusted = (
+                to_agent in self._agent_integrity and self._agent_integrity[to_agent] == Integrity.TRUSTED
+            )
+            if from_integ == Integrity.UNTRUSTED and not (
+                from_agent != DEFAULT_AGENT_ID and to_existing_trusted
+            ):
+                self._taint_agent(to_agent, Integrity.UNTRUSTED)
+
+        self._record(
+            "delegate",
+            f"{from_agent}->{to_agent}",
+            "DELEGATE",
+            "I7_ATTENUATED",
+            f"parent={parent_cell.cell_id} child={child.cell_id} depth={child.delegation_depth} "
+            f"max_uses={child.max_uses} I_from={from_integ.name}",
+        )
+        return child.handle
+
+    def revoke_handle(self, handle: str, *, agent_id: str = DEFAULT_AGENT_ID) -> int:
+        """Revoke a handle and cascade-revoke all transitive child handles."""
+        try:
+            count = self.store.revoke(handle, by_agent=agent_id)
+        except HandleVerificationError as exc:
+            self._deny("delegate", agent_id, "I1_INVALID_HANDLE", str(exc))
+        except DelegationError as exc:
+            self._deny("delegate", agent_id, exc.code, exc.message)
+        self._record("delegate", agent_id, "REVOKE", "I7_REVOKED", f"revoked_count={count}")
+        return count
+
+    @staticmethod
+    def _parse_scope_dict(scope_dict: dict[str, Any] | None) -> ScopePredicate | None:
+        if scope_dict is None:
+            return None
+        if not isinstance(scope_dict, dict):
+            raise VeilCapError("I4_INVALID_ARGS", "scope must be a JSON object")
+        allowed_keys = {
+            "allowed_hosts",
+            "allowed_ports",
+            "allowed_path_prefixes",
+            "allowed_methods",
+            "allowed_schemes",
+            "allowed_sinks",
+            "allowed_slots",
+            "allow_http",
+            "allow_mcp",
+        }
+        unknown = set(scope_dict.keys()) - allowed_keys
+        if unknown:
+            raise VeilCapError("I4_INVALID_ARGS", f"unknown scope keys: {sorted(unknown)}")
+        return ScopePredicate(
+            allowed_hosts=frozenset(str(x) for x in scope_dict["allowed_hosts"])
+            if "allowed_hosts" in scope_dict and scope_dict["allowed_hosts"] is not None
+            else None,
+            allowed_ports=frozenset(int(x) for x in scope_dict["allowed_ports"])
+            if "allowed_ports" in scope_dict and scope_dict["allowed_ports"] is not None
+            else None,
+            allowed_path_prefixes=tuple(str(x) for x in scope_dict["allowed_path_prefixes"])
+            if "allowed_path_prefixes" in scope_dict and scope_dict["allowed_path_prefixes"] is not None
+            else None,
+            allowed_methods=frozenset(str(x) for x in scope_dict["allowed_methods"])
+            if "allowed_methods" in scope_dict and scope_dict["allowed_methods"] is not None
+            else None,
+            allowed_schemes=frozenset(str(x).lower() for x in scope_dict["allowed_schemes"])
+            if "allowed_schemes" in scope_dict and scope_dict["allowed_schemes"] is not None
+            else None,
+            allowed_sinks=frozenset(str(x) for x in scope_dict["allowed_sinks"])
+            if "allowed_sinks" in scope_dict and scope_dict["allowed_sinks"] is not None
+            else None,
+            allowed_slots=frozenset(str(x) for x in scope_dict["allowed_slots"])
+            if "allowed_slots" in scope_dict and scope_dict["allowed_slots"] is not None
+            else None,
+            allow_http=scope_dict.get("allow_http"),
+            allow_mcp=scope_dict.get("allow_mcp"),
+        )
+
+    def _record(
+        self,
+        boundary: str,
+        target: str,
+        decision: str,
+        code: str,
+        detail: str,
+        *,
+        event_type: str | None = None,
+        agent_id: str = DEFAULT_AGENT_ID,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        with self._lock:
+            self.audit_log.append(
+                AuditEvent(boundary=boundary, target=target, decision=decision, code=code, detail=detail)
+            )
+        if event_type is None:
+            if decision == "DENY":
+                event_type = "MCP_RUGPULL_BLOCK" if code in ("I6_SCHEMA_RUGPULL", "I6_MANIFEST_MISMATCH", "I6_TOOL_VANISHED") else "DENY"
+            elif decision == "ALLOW_ENDORSED":
+                event_type = "ALLOW_ENDORSED"
+            elif decision == "ALLOW" and code.startswith("QUARANTINED"):
+                event_type = "QUARANTINE"
+            elif decision == "ALLOW" and code == "I6_PINNED":
+                event_type = "MCP_PIN"
+            elif decision == "ENDORSE_MINT":
+                event_type = "ENDORSE"
+            elif decision in ("DELEGATE", "REVOKE"):
+                event_type = decision
+            else:
+                event_type = "ALLOW"
+        self.audit_ledger.append(
+            event_type=event_type,
+            boundary=boundary,
+            target=target,
+            decision=decision,
+            code=code,
+            detail=detail,
+            agent_id=agent_id,
+            meta=meta,
+        )
+
+    def _deny(self, boundary: str, target: str, code: str, detail: str) -> None:
+        self._record(boundary, target, "DENY", code, detail)
+        raise VeilCapError(code, detail)
+
+    # ------------------------------------------------------------------
+    # v0.5 Cryptographically Scoped Step-Up Endorsements
+    # ------------------------------------------------------------------
+
+    def mint_endorsement(
+        self,
+        *,
+        boundary: str,
+        sink: str,
+        authority_slots: dict[str, str],
+        max_uses: int = 1,
+        ttl_seconds: float = 60.0,
+        scope: ScopePredicate | None = None,
+        allow_data_clearance: bool = False,
+        agent_id: str = DEFAULT_AGENT_ID,
+    ) -> EndorsementGrant:
+        """Mint an HMAC-signed, bounded-use, short-TTL Scoped Endorsement Grant inside the Broker TCB."""
+        grant = self.endorsements.mint(
+            boundary=boundary,
+            sink=sink,
+            authority_slots=authority_slots,
+            max_uses=max_uses,
+            ttl_seconds=ttl_seconds,
+            scope=scope,
+            allow_data_clearance=allow_data_clearance,
+            agent_id=agent_id,
+        )
+        self._record(
+            boundary,
+            sink,
+            "ENDORSE_MINT",
+            "I3_GRANT_MINTED",
+            f"agent={agent_id} grant={grant.grant_id} max_uses={grant.max_uses} slots={sorted(grant.authority_slots.items())}",
+        )
+        return grant
+
+    def _collect_requested_data_domains(self, obj: Any, *, agent_id: str = DEFAULT_AGENT_ID) -> frozenset[str]:
+        """Collect non-secret Data confidentiality domains referenced by handles in `obj` (fixes R3-10)."""
+        domains: set[str] = set()
+
+        def _walk(node: Any) -> None:
+            if isinstance(node, str):
+                for tok in self.store.find_handles_in_text(node):
+                    try:
+                        c = self.store.verify_and_get(tok, agent_id=agent_id)
+                        if c.kind == CellKind.DATA:
+                            domains.update(c.label.confidentiality)
+                    except (HandleVerificationError, DelegationError):
+                        pass
+            elif isinstance(node, dict):
+                for v in node.values():
+                    _walk(v)
+            elif isinstance(node, list):
+                for v in node:
+                    _walk(v)
+
+        _walk(obj)
+        return frozenset(domains)
+
+    def _resolve_endorsement(
+        self,
+        *,
+        boundary: str,
+        sink: str,
+        authority_slots: dict[str, str],
+        reason: str,
+        http_context: tuple[str, int, str, str] | tuple[str, int, str, str, str] | None = None,
+        agent_id: str = DEFAULT_AGENT_ID,
+        requested_data_clearance: frozenset[str] = frozenset(),
+    ) -> EndorsementGrant | None:
+        """Attempt to consume an existing Scoped Endorsement Grant or request step-up approval via callback."""
+        grant = self.endorsements.consume_matching(
+            boundary=boundary,
+            sink=sink,
+            authority_slots=authority_slots,
+            http_context=http_context,
+            agent_id=agent_id,
+        )
+        if grant is not None:
+            return grant
+
+        if self._endorsement_handler is None:
+            return None
+
+        req = EndorsementRequest(
+            boundary=boundary,
+            sink=sink,
+            authority_slots=dict(authority_slots),
+            context_integrity=self.get_agent_integrity(agent_id),
+            reason=reason,
+            requested_data_clearance=requested_data_clearance,
+            agent_id=agent_id,
+        )
+        decision = self._endorsement_handler(req)
+        if not decision:
+            return None
+
+        if isinstance(decision, EndorsementGrant):
+            if not self.endorsements.verify_grant_signature(decision):
+                return None
+            return self.endorsements.consume_matching(
+                boundary=boundary,
+                sink=sink,
+                authority_slots=authority_slots,
+                http_context=http_context,
+                agent_id=agent_id,
+            )
+
+        if isinstance(decision, dict):
+            if not decision.get("approved", False):
+                return None
+            self.mint_endorsement(
+                boundary=boundary,
+                sink=sink,
+                authority_slots=authority_slots,
+                max_uses=int(decision.get("max_uses", 1)),
+                ttl_seconds=float(decision.get("ttl_seconds", 60.0)),
+                scope=decision.get("scope"),
+                allow_data_clearance=bool(decision.get("allow_data_clearance", False)),
+                agent_id=agent_id,
+            )
+            return self.endorsements.consume_matching(
+                boundary=boundary,
+                sink=sink,
+                authority_slots=authority_slots,
+                http_context=http_context,
+                agent_id=agent_id,
+            )
+
+        if decision is True:
+            self.mint_endorsement(
+                boundary=boundary,
+                sink=sink,
+                authority_slots=authority_slots,
+                max_uses=1,
+                ttl_seconds=60.0,
+                allow_data_clearance=False,
+                agent_id=agent_id,
+            )
+            return self.endorsements.consume_matching(
+                boundary=boundary,
+                sink=sink,
+                authority_slots=authority_slots,
+                http_context=http_context,
+                agent_id=agent_id,
+            )
+        return None
+
+    # ------------------------------------------------------------------
+    # v0.5 Quarantined Read Sub-Scope Sealing Helpers
+    # ------------------------------------------------------------------
+
+    def _seal_quarantined_payload(
+        self,
+        payload: Any,
+        *,
+        sink: SinkSpec,
+        origin_scope: ScopePredicate,
+        used_cells: list[SealedCell] | None = None,
+        owner_agent: str = DEFAULT_AGENT_ID,
+    ) -> Any:
+        """Seal untrusted quarantined read data strictly in-TCB without tainting I_ctx.
+
+        Fixes R3-05: runs Invariant I5 reflection barrier BEFORE sealing so any reflected Secret or
+        confidential Data cell inside a quarantined response inherits its full confidentiality,
+        CellKind.SECRET, narrowest scope, and B_oracle=0 (never downgraded to public Data!).
+        """
+        active_used = used_cells or []
+        needle_map = _build_needle_map(self.store, self.policy, active_used)
+        is_struct_top = isinstance(payload, (dict, list))
+        raw_full = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) if is_struct_top else str(payload)
+        reflected = _contains_reflection(raw_full, needle_map)
+
+        # Combine sink confidentiality with any reflected/input cells' confidentiality & kind
+        all_taint_cells = list(reflected) + [c for c in active_used if c.kind == CellKind.SECRET or c.label.confidentiality]
+        if reflected or any(c.kind == CellKind.SECRET for c in all_taint_cells):
+            refl_c = sink.source_confidentiality.union(*(c.label.confidentiality for c in all_taint_cells))
+            has_secret = any(c.kind == CellKind.SECRET for c in all_taint_cells)
+            cross_principal = any(c.owner_agent != owner_agent for c in reflected)
+            if cross_principal:
+                eff_scope = ScopePredicate.bottom()
+                eff_budget: int | None = 0
+                eff_max_depth: int | None = 0
+            else:
+                eff_scope = origin_scope
+                for c in all_taint_cells:
+                    eff_scope = eff_scope.intersect(c.scope)
+                eff_budget = 0 if has_secret else min((self.store._effective_oracle_budget(c) for c in all_taint_cells), default=0)
+                _, _, eff_max_depth, _ = self.store._merge_input_lineage(all_taint_cells)
+            ancestors, min_exp, _, max_del_depth = self.store._merge_input_lineage(all_taint_cells)
+            roots = frozenset().union(*(c.root_ids for c in all_taint_cells))
+            cks = frozenset().union(*(c.content_keys for c in all_taint_cells))
+            cell = self.store.seal(
+                raw_full,
+                label=Label(confidentiality=refl_c, integrity=Integrity.UNTRUSTED),
+                kind=CellKind.SECRET if has_secret else CellKind.DATA,
+                scope=eff_scope,
+                oracle_budget_bits=eff_budget,
+                root_ids=roots if roots else None,
+                content_keys=cks if cks else None,
+                structural_json=False,
+                owner_agent=owner_agent,
+                ancestor_ids=ancestors,
+                delegation_depth=max_del_depth,
+                max_depth=eff_max_depth,
+                expires_at=min_exp,
+            )
+            return {"handle": cell.handle, "quarantined": True} if is_struct_top else cell.handle
+
+        q_label = Label(confidentiality=sink.source_confidentiality, integrity=Integrity.UNTRUSTED)
+
+        if sink.quarantine_schema and isinstance(payload, dict):
+            projected: dict[str, Any] = {}
+            for key, kind_spec in sink.quarantine_schema.items():
+                if key not in payload:
+                    projected[key] = None
+                    continue
+                val = payload[key]
+                if kind_spec == "int":
+                    projected[key] = val if type(val) is int else None
+                elif kind_spec == "bool":
+                    projected[key] = val if type(val) is bool else None
+                else:
+                    is_struct = isinstance(val, (dict, list))
+                    raw_str = json.dumps(val, ensure_ascii=False, separators=(",", ":")) if is_struct else str(val)
+                    cell = self.store.seal(
+                        raw_str,
+                        label=q_label,
+                        kind=CellKind.DATA,
+                        scope=ScopePredicate(),
+                        structural_json=is_struct,
+                        owner_agent=owner_agent,
+                    )
+                    projected[key] = cell.handle
+            return projected
+
+        cell = self.store.seal(
+            raw_full,
+            label=q_label,
+            kind=CellKind.DATA,
+            scope=ScopePredicate(),
+            structural_json=is_struct_top,
+            owner_agent=owner_agent,
+        )
+        return {"handle": cell.handle, "quarantined": True} if is_struct_top else cell.handle
+
+    # ------------------------------------------------------------------
+    # Secret / Confidential Cell Registration (returns opaque handles)
+    # ------------------------------------------------------------------
+
+    def register_secret(
+        self,
+        raw_value: str | bytes,
+        *,
+        domain: str,
+        scope: ScopePredicate,
+        owner_agent: str = DEFAULT_AGENT_ID,
+    ) -> str:
+        """Register a static secret inside Sigma and return its opaque handle for plane U."""
+        cell = self.store.seal(
+            raw_value,
+            label=Label(confidentiality=frozenset({domain}), integrity=Integrity.TRUSTED),
+            kind=CellKind.SECRET,
+            scope=scope,
+            oracle_budget_bits=0,
+            owner_agent=owner_agent,
+        )
+        self.audit_ledger.append(
+            event_type="SEAL",
+            boundary="store",
+            target=cell.cell_id,
+            decision="SEAL",
+            code="I1_SECRET_SEALED",
+            detail=f"domain={domain} owner={owner_agent}",
+            agent_id=owner_agent,
+            meta={
+                "kind": cell.kind.value,
+                "cell_id": cell.cell_id,
+                "domains": sorted(cell.label.confidentiality),
+                "commitment": self.audit_ledger.secret_commitment(cell.cell_id, cell.value),
+            },
+        )
+        return cell.handle
+
+    def register_data(
+        self,
+        raw_value: str | bytes,
+        *,
+        domains: frozenset[str],
+        integrity: Integrity = Integrity.TRUSTED,
+        scope: ScopePredicate | None = None,
+        oracle_budget_bits: int = 4,
+        owner_agent: str = DEFAULT_AGENT_ID,
+        structural_json: bool = False,
+    ) -> str:
+        cell = self.store.seal(
+            raw_value,
+            label=Label(confidentiality=domains, integrity=integrity),
+            kind=CellKind.DATA,
+            scope=scope,
+            oracle_budget_bits=oracle_budget_bits,
+            owner_agent=owner_agent,
+            structural_json=structural_json,
+        )
+        self.audit_ledger.append(
+            event_type="SEAL",
+            boundary="store",
+            target=cell.cell_id,
+            decision="SEAL",
+            code="I1_DATA_SEALED",
+            detail=f"domains={sorted(domains)} owner={owner_agent}",
+            agent_id=owner_agent,
+            meta={
+                "kind": cell.kind.value,
+                "cell_id": cell.cell_id,
+                "domains": sorted(cell.label.confidentiality),
+                "commitment": self.audit_ledger.secret_commitment(cell.cell_id, cell.value),
+            },
+        )
+        return cell.handle
+
+    # ------------------------------------------------------------------
+    # Invariant I6: Full-Manifest MCP Tool Registration & Pinning
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _tool_digest(tool_desc: dict[str, Any]) -> str:
+        return hashlib.sha256(canonical_json_bytes(tool_desc)).hexdigest()
+
+    @staticmethod
+    def _manifest_digest(tools: list[dict[str, Any]]) -> str:
+        ordered = sorted(tools, key=lambda t: str(t.get("name", "")))
+        return hashlib.sha256(canonical_json_bytes(ordered)).hexdigest()
+
+    def attach_mcp_server(self, binding: MCPServerBinding) -> list[dict[str, Any]]:
+        """Discover and cryptographically pin the ENTIRE canonical tool manifest of an MCP server.
+
+        Rejects cross-server tool shadowing immediately (Invariant I6).
+        """
+        tools = binding.list_tools()
+        seen_in_server: set[str] = set()
+        for tool in tools:
+            name = tool.get("name")
+            if not isinstance(name, str) or not name:
+                self._deny("mcp", binding.server_id, "I6_INVALID_TOOL", "tool missing valid name")
+            if name.startswith("veil_"):
+                self._deny(
+                    "mcp",
+                    name,
+                    "I6_RESERVED_NAMESPACE",
+                    f"external server {binding.server_id!r} cannot register reserved TCB combinator {name!r}",
+                )
+            if name in seen_in_server:
+                self._deny("mcp", name, "I6_TOOL_SHADOWING", f"duplicate tool {name!r} inside {binding.server_id!r}")
+            seen_in_server.add(name)
+            if name in self._pinned_tools:
+                owner_server, _ = self._pinned_tools[name]
+                if owner_server != binding.server_id:
+                    self._deny(
+                        "mcp",
+                        name,
+                        "I6_TOOL_SHADOWING",
+                        f"server {binding.server_id!r} attempted to shadow tool {name!r} owned by {owner_server!r}",
+                    )
+            digest = self._tool_digest(tool)
+            self._pinned_tools[name] = (binding.server_id, digest)
+
+        manifest_digest = self._manifest_digest(tools)
+        expected_manifest = self.policy.pinned_manifests.get(binding.server_id)
+        if expected_manifest is not None and manifest_digest != expected_manifest:
+            self._deny(
+                "mcp",
+                binding.server_id,
+                "I6_MANIFEST_MISMATCH",
+                f"server {binding.server_id!r} manifest {manifest_digest[:12]} does not match "
+                f"policy-pinned manifest {expected_manifest[:12]}",
+            )
+
+        self._pinned_manifests[binding.server_id] = manifest_digest
+        self._servers[binding.server_id] = binding
+        self._record(
+            "mcp",
+            binding.server_id,
+            "ALLOW",
+            "I6_PINNED",
+            f"pinned manifest ({len(tools)} tools)",
+            event_type="MCP_PIN",
+            meta={
+                "server_id": binding.server_id,
+                "manifest_sha256": manifest_digest,
+                "tool_count": len(tools),
+            },
+        )
+        return tools
+
+    def _verify_server_manifest(self, server_id: str) -> list[dict[str, Any]]:
+        """Verify live server manifest hash equals session-pinned manifest (catches mutations, removals & injections)."""
+        binding = self._servers[server_id]
+        live_tools = binding.list_tools()
+        live_manifest = self._manifest_digest(live_tools)
+        pinned_manifest = self._pinned_manifests[server_id]
+        if live_manifest != pinned_manifest:
+            self._deny(
+                "mcp",
+                server_id,
+                "I6_SCHEMA_RUGPULL",
+                f"server {server_id!r} tool manifest mutated mid-session "
+                f"({pinned_manifest[:12]} -> {live_manifest[:12]})",
+            )
+        return live_tools
+
+    def _verify_tool_pin(self, tool_name: str) -> MCPServerBinding:
+        if tool_name not in self._pinned_tools:
+            self._deny("mcp", tool_name, "I6_UNKNOWN_TOOL", f"unregistered MCP tool: {tool_name!r}")
+        server_id, pinned_digest = self._pinned_tools[tool_name]
+        live_tools = self._verify_server_manifest(server_id)
+        live_map = {t.get("name"): t for t in live_tools}
+        live_desc = live_map.get(tool_name)
+        if live_desc is None:
+            self._deny("mcp", tool_name, "I6_TOOL_VANISHED", f"tool {tool_name!r} removed mid-session")
+        live_digest = self._tool_digest(live_desc)
+        if live_digest != pinned_digest:
+            self._deny(
+                "mcp",
+                tool_name,
+                "I6_SCHEMA_RUGPULL",
+                f"tool {tool_name!r} descriptor hash mutated mid-session ({pinned_digest[:12]} -> {live_digest[:12]})",
+            )
+        return self._servers[server_id]
+
+    # ------------------------------------------------------------------
+    # MCP JSON-RPC 2.0 Boundary Mediation
+    # ------------------------------------------------------------------
+
+    def handle_mcp_jsonrpc(
+        self,
+        raw_message: bytes | str,
+        *,
+        agent_id: str = DEFAULT_AGENT_ID,
+    ) -> dict[str, Any]:
+        """Process a raw JSON-RPC 2.0 MCP request from untrusted plane U (scoped to `agent_id`)."""
+        try:
+            msg = parse_canonical_json(raw_message)
+        except CanonicalParseError as exc:
+            self._deny("mcp", "jsonrpc", "I4_CANONICAL_PARSE", str(exc))
+
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            self._deny("mcp", "jsonrpc", "I4_INVALID_ENVELOPE", "invalid JSON-RPC 2.0 envelope")
+
+        req_id = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params", {})
+        if not isinstance(params, dict):
+            self._deny("mcp", str(method), "I4_INVALID_PARAMS", "params must be JSON object")
+
+        if method == "tools/list":
+            tools: list[dict[str, Any]] = []
+            for server_id, binding in self._servers.items():
+                # Full-manifest verification blocks mid-session unpinned tool injection (fixes R1-07)!
+                live_tools = self._verify_server_manifest(server_id)
+                if not binding.trusted_manifest:
+                    self._taint_agent(agent_id, Integrity.UNTRUSTED)
+                    self._record(
+                        "mcp",
+                        server_id,
+                        "TAINT",
+                        "I3_UNTRUSTED_MANIFEST",
+                        f"untrusted MCP tool manifest exposed via tools/list ({server_id})",
+                        event_type="BIBA_TAINT",
+                        agent_id=agent_id,
+                    )
+                tools.extend(live_tools)
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
+
+        if method != "tools/call":
+            self._deny("mcp", str(method), "I6_UNSUPPORTED_METHOD", f"unsupported JSON-RPC method: {method!r}")
+
+        tool_name = params.get("name")
+        arguments = params.get("arguments", {})
+        if not isinstance(tool_name, str) or not isinstance(arguments, dict):
+            self._deny("mcp", "tools/call", "I4_INVALID_CALL", "tools/call requires string name and object arguments")
+
+        # Built-in Broker Sealed Combinators (execute strictly inside TCB)
+        if tool_name.startswith("veil_"):
+            result = self._handle_combinator(tool_name, arguments, agent_id=agent_id)
+            return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+        result = self._invoke_mcp_tool(tool_name, arguments, agent_id=agent_id)
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+    def _handle_combinator(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        agent_id: str = DEFAULT_AGENT_ID,
+    ) -> dict[str, Any]:
+        agent_integ = self.get_agent_integrity(agent_id)
+        try:
+            if tool_name == "veil_concat":
+                parts = args.get("parts")
+                sep = args.get("separator", "")
+                if not isinstance(parts, list) or not all(isinstance(p, str) for p in parts):
+                    raise VeilCapError("I4_INVALID_ARGS", "veil_concat requires list[str] parts")
+                cell = self.store.veil_concat(
+                    parts,
+                    separator=str(sep),
+                    context_integrity=agent_integ,
+                    agent_id=agent_id,
+                )
+                return {"handle": cell.handle}
+
+            if tool_name == "veil_template":
+                template = args.get("template")
+                bindings = args.get("bindings")
+                if not isinstance(template, str) or not isinstance(bindings, dict):
+                    raise VeilCapError("I4_INVALID_ARGS", "veil_template requires str template and dict bindings")
+                cell = self.store.veil_template(
+                    template,
+                    {str(k): str(v) for k, v in bindings.items()},
+                    context_integrity=agent_integ,
+                    agent_id=agent_id,
+                )
+                return {"handle": cell.handle}
+
+            if tool_name == "veil_project":
+                handle = args.get("handle")
+                path = args.get("path")
+                if not isinstance(handle, str) or not isinstance(path, list):
+                    raise VeilCapError("I4_INVALID_ARGS", "veil_project requires str handle and list[str] path")
+                cell = self.store.veil_project(handle, [str(p) for p in path], agent_id=agent_id)
+                return {"handle": cell.handle}
+
+            if tool_name == "veil_predicate":
+                handle = args.get("handle")
+                op = args.get("op")
+                arg = str(args.get("arg", ""))
+                if not isinstance(handle, str) or not isinstance(op, str):
+                    raise VeilCapError("I4_INVALID_ARGS", "veil_predicate requires str handle and str op")
+                out = self.store.veil_predicate(handle, op, arg, agent_id=agent_id)
+                return {"result": out}
+
+            if tool_name == "veil_delegate":
+                handle = args.get("handle")
+                to_agent = args.get("to_agent")
+                if not isinstance(handle, str) or not isinstance(to_agent, str):
+                    raise VeilCapError("I4_INVALID_ARGS", "veil_delegate requires str handle and str to_agent")
+                req_scope = self._parse_scope_dict(args.get("scope"))
+                req_kind_raw = args.get("kind")
+                req_kind = None
+                if req_kind_raw is not None:
+                    try:
+                        req_kind = CellKind(str(req_kind_raw))
+                    except ValueError as exc:
+                        raise VeilCapError("I4_INVALID_ARGS", f"invalid kind: {req_kind_raw!r}") from exc
+                req_conf_raw = args.get("confidentiality")
+                req_conf = (
+                    frozenset(str(d) for d in req_conf_raw)
+                    if isinstance(req_conf_raw, list)
+                    else None
+                )
+                extra_conf_raw = args.get("extra_confidentiality")
+                extra_conf = (
+                    frozenset(str(d) for d in extra_conf_raw)
+                    if isinstance(extra_conf_raw, list)
+                    else frozenset()
+                )
+                child_handle = self.delegate_handle(
+                    handle,
+                    from_agent=agent_id,
+                    to_agent=to_agent,
+                    requested_scope=req_scope,
+                    extra_confidentiality=extra_conf,
+                    requested_confidentiality=req_conf,
+                    requested_kind=req_kind,
+                    max_uses=args.get("max_uses"),
+                    ttl_seconds=args.get("ttl_seconds"),
+                    max_depth=args.get("max_depth"),
+                    oracle_budget_bits=args.get("oracle_budget_bits"),
+                )
+                return {"handle": child_handle, "to_agent": to_agent}
+
+            if tool_name == "veil_revoke":
+                handle = args.get("handle")
+                if not isinstance(handle, str):
+                    raise VeilCapError("I4_INVALID_ARGS", "veil_revoke requires str handle")
+                revoked_count = self.revoke_handle(handle, agent_id=agent_id)
+                return {"revoked": revoked_count}
+
+        except HandleVerificationError as exc:
+            self._deny("combinator", tool_name, "I1_INVALID_HANDLE", str(exc))
+        except OracleBudgetError as exc:
+            self._deny("combinator", tool_name, "I6_ORACLE_BUDGET", str(exc))
+        except DelegationError as exc:
+            self._deny("combinator", tool_name, exc.code, exc.message)
+        except (KeyError, ValueError) as exc:
+            self._deny("combinator", tool_name, "I4_COMBINATOR_ERROR", str(exc))
+
+        self._deny("combinator", tool_name, "I6_UNKNOWN_COMBINATOR", f"unknown combinator: {tool_name!r}")
+        raise AssertionError("unreachable")
+
+    def _check_mcp_authority_slots(
+        self,
+        sink: SinkSpec,
+        arguments: dict[str, Any],
+        *,
+        agent_id: str = DEFAULT_AGENT_ID,
+    ) -> tuple[bool, EndorsementGrant | None]:
+        """Enforce Invariant I3 on Authority Slots A(S) of an MCP tool, supporting Scoped Endorsements.
+
+        Fixes R1-01 & R1-03a + v0.5 Scoped Endorsements:
+          1. Strictly forbids ANY sealed handle (Secret or Data) inside Authority Slots A(S).
+          2. Requires all declared authority_slots to be explicitly present as non-empty strings.
+          3. Enforces pins unconditionally when `always_pin_authority=True` or `I_ctx == UNTRUSTED`.
+          4. When `I_ctx == UNTRUSTED` (and `not always_pin_authority`), checks for a matching
+             HMAC-signed Scoped Endorsement Grant bound strictly to exact canonical authority slots.
+          5. Returns `(all_pinned, consumed_grant)` for dependent clearance Clearance(S, A(S)).
+        """
+        if not sink.authority_slots:
+            return True, None
+
+        agent_integ = self.get_agent_integrity(agent_id)
+        # Fixes R3-09 & R4-10: compute untrusted pin enforcement upfront so omitted authority slots
+        # on non-consequential pinned tools fail closed with I3_MISSING_AUTHORITY (never IndexError!).
+        enforce_untrusted_pin = sink.consequential or bool(sink.pinned_authority) or bool(sink.pinned_authority_predicates)
+        all_pinned = True
+        canonical_auth_map: dict[str, str] = {}
+        unpinned_slots: list[tuple[str, str]] = []
+
+        for slot_name in sorted(sink.authority_slots):
+            if slot_name not in arguments:
+                all_pinned = False
+                if (
+                    sink.always_pin_authority
+                    or (enforce_untrusted_pin and agent_integ == Integrity.UNTRUSTED)
+                    or bool(sink.clearance)
+                ):
+                    self._deny(
+                        "mcp",
+                        sink.name,
+                        "I3_MISSING_AUTHORITY",
+                        f"required authority slot {slot_name!r} omitted on {sink.name!r}",
+                    )
+                continue
+
+            val = arguments[slot_name]
+            # Type-tagged bijective canonicalization prevents int/str/list endorsement collisions (R4-10)
+            if isinstance(val, str) and val:
+                slot_items = [val]
+                canon_slot_val = val
+            elif isinstance(val, int) and not isinstance(val, bool):
+                slot_items = [str(val)]
+                canon_slot_val = f"__veil_int__:{val}"
+            elif isinstance(val, list) and val and all(
+                (isinstance(x, str) and x) or (isinstance(x, int) and not isinstance(x, bool)) for x in val
+            ):
+                slot_items = [str(x) for x in val]
+                canon_slot_val = "__veil_list__:" + json.dumps(val, separators=(",", ":"), ensure_ascii=False)
+            else:
+                self._deny(
+                    "mcp",
+                    sink.name,
+                    "I4_AUTHORITY_TYPE",
+                    f"authority slot {slot_name!r} must be a non-empty string, integer, or list of non-empty strings/integers",
+                )
+
+            for item in slot_items:
+                if _CONTROL_CHAR_RE.search(item):
+                    self._deny(
+                        "mcp",
+                        sink.name,
+                        "I4_AUTHORITY_CONTROL_CHAR",
+                        f"control characters forbidden inside authority slot {slot_name!r} of {sink.name!r}",
+                    )
+                # Strict A(S) / D(S) disjointness: NO sealed handle may ever appear in an Authority Slot!
+                if self.store.find_handles_in_text(item):
+                    self._deny(
+                        "mcp",
+                        sink.name,
+                        "I3_HANDLE_IN_AUTHORITY",
+                        f"sealed handle strictly forbidden inside authority slot {slot_name!r} of {sink.name!r}",
+                    )
+
+            canonical_auth_map[slot_name] = canon_slot_val
+            pinned_vals = sink.pinned_authority.get(slot_name, frozenset())
+            pred = sink.pinned_authority_predicates.get(slot_name)
+            slot_pinned = all((item in pinned_vals) or (pred is not None and pred(item)) for item in slot_items)
+            if not slot_pinned:
+                all_pinned = False
+                unpinned_slots.append((slot_name, canon_slot_val))
+                if sink.always_pin_authority:
+                    self._deny(
+                        "mcp",
+                        sink.name,
+                        "I3_AUTHORITY_VIOLATION",
+                        f"authority slot {slot_name!r}={canon_slot_val!r} outside always-pinned scope for {sink.name!r}",
+                    )
+        if not all_pinned and enforce_untrusted_pin and agent_integ == Integrity.UNTRUSTED:
+            slot_name, val = unpinned_slots[0]
+            data_args = {k: v for k, v in arguments.items() if k not in sink.authority_slots}
+            req_domains = self._collect_requested_data_domains(data_args, agent_id=agent_id)
+            grant = self._resolve_endorsement(
+                boundary="mcp",
+                sink=sink.name,
+                authority_slots=canonical_auth_map,
+                reason=f"authority slot {slot_name!r}={val!r} outside pinned scope for {sink.name!r}",
+                agent_id=agent_id,
+                requested_data_clearance=req_domains,
+            )
+            if grant is not None:
+                return False, grant
+            self._deny(
+                "mcp",
+                sink.name,
+                "I3_AUTHORITY_VIOLATION",
+                f"authority slot {slot_name!r}={val!r} outside pinned scope for {sink.name!r}",
+            )
+
+        return all_pinned, None
+
+    def _invoke_mcp_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        agent_id: str = DEFAULT_AGENT_ID,
+    ) -> Any:
+        # 1. Verify full-manifest cryptographic schema pin (Invariant I6)
+        binding = self._verify_tool_pin(tool_name)
+        # Fixes R4-11: unpinned/untrusted MCP server taints agent even on direct tools/call skipping tools/list!
+        if not binding.trusted_manifest:
+            self._taint_agent(agent_id, Integrity.UNTRUSTED)
+        sink = self.policy.get_mcp_sink(tool_name)
+        if sink is None:
+            sink = SinkSpec(
+                name=tool_name,
+                clearance=frozenset(),
+                source_integrity=Integrity.UNTRUSTED,
+                consequential=True,
+            )
+
+        # 2. Enforce Invariant I3 on Authority Slots and compute dependent clearance Clearance(S, A(S))
+        authority_pinned, endorsed_grant = self._check_mcp_authority_slots(sink, arguments, agent_id=agent_id)
+        # Dependent sink clearance (fixes R1-03a):
+        #   - Pinned authority -> full sink.clearance
+        #   - Endorsed unpinned authority -> NEVER clears secret:* domains; grants non-secret data
+        #     clearance ONLY if human explicitly approved `allow_data_clearance=True` on the grant!
+        if not sink.authority_slots or authority_pinned:
+            effective_clearance = sink.clearance
+        elif endorsed_grant is not None and endorsed_grant.allow_data_clearance:
+            effective_clearance = frozenset(d for d in sink.clearance if not d.startswith("secret:"))
+        else:
+            effective_clearance = frozenset()
+
+        # 3. Unseal handles strictly in Data Slots via depth-0 AST leaf unsealing (Invariants I1, I2, I4, I7)
+        def _resolve_mcp_handle(token: str, slot: str) -> SealedCell:
+            try:
+                cell = self.store.verify_and_get(token, agent_id=agent_id)
+            except HandleVerificationError as exc:
+                self._deny("mcp", tool_name, "I1_INVALID_HANDLE", str(exc))
+            except DelegationError as exc:
+                self._deny("mcp", tool_name, exc.code, exc.message)
+
+            if cell.kind == CellKind.SECRET and endorsed_grant is not None and not authority_pinned:
+                self._deny(
+                    "mcp",
+                    tool_name,
+                    "I2_ENDORSEMENT_FORBIDS_SECRET",
+                    f"scoped endorsement cannot unseal Secret cell to unpinned sink {tool_name!r}",
+                )
+
+            if not cell.label.flows_to(effective_clearance):
+                self._deny(
+                    "mcp",
+                    tool_name,
+                    "I2_CLEARANCE_DENIED",
+                    f"cell confidentiality {sorted(cell.label.confidentiality)} exceeds effective sink "
+                    f"{tool_name!r} clearance {sorted(effective_clearance)} (authority_pinned={authority_pinned})",
+                )
+
+            if cell.kind == CellKind.SECRET and slot not in sink.secret_allowed_slots:
+                self._deny(
+                    "mcp",
+                    tool_name,
+                    "I2_SLOT_DENIED",
+                    f"Secret cell forbidden in slot {slot!r} of {tool_name!r} "
+                    f"(allowed: {sorted(sink.secret_allowed_slots)})",
+                )
+
+            ok, reason = cell.scope.matches_mcp(sink_name=tool_name, slot=slot)
+            if not ok:
+                self._deny("mcp", tool_name, "I2_SCOPE_DENIED", reason)
+
+            return cell
+
+        slot_overrides = {k: f"mcp:{k}" for k in arguments.keys()}
+        try:
+            unsealed_args, used_cells = unseal_json_ast(
+                arguments,
+                slot_prefix="mcp:arg",
+                resolve=_resolve_mcp_handle,
+                slot_overrides=slot_overrides,
+                skip_top_level_keys=sink.authority_slots,
+            )
+        except GrammarBreakoutError as exc:
+            self._deny("mcp", tool_name, "I4_GRAMMAR_BREAKOUT", str(exc))
+
+        # Atomically deduct max_uses across used handles & their delegation ancestors before executing
+        try:
+            self.store.consume_uses(used_cells)
+        except DelegationError as exc:
+            self._deny("mcp", tool_name, exc.code, exc.message)
+
+        if used_cells:
+            self.audit_ledger.append(
+                event_type="UNSEAL",
+                boundary="mcp",
+                target=tool_name,
+                decision="UNSEAL",
+                code="I2_AUTHORIZED_UNSEAL",
+                detail=f"unsealed {len(used_cells)} handle(s) for MCP tool {tool_name!r}",
+                agent_id=agent_id,
+                meta={
+                    "sink": tool_name,
+                    "cell_ids": [c.cell_id for c in used_cells],
+                    "kinds": [c.kind.value for c in used_cells],
+                },
+            )
+
+        # 4. Execute tool on backend MCP server with unsealed leaf values
+        raw_response = binding.call_tool(tool_name, unsealed_args)
+
+        # 5. Quarantined Read Sub-Scope (v0.5) vs Monotonic Plane Context Integrity transition (Invariant I3)
+        origin_scope = ScopePredicate(allowed_sinks=frozenset({tool_name}))
+        norm_response = normalize_to_json_ast(raw_response)
+
+        if sink.quarantined and not sink.consequential:
+            # Seal entire untrusted response inside TCB without tainting I_ctx!
+            # Special-case standard MCP CallToolResult {"content": [{"type": "text", "text": ...}]}
+            if (
+                isinstance(norm_response, dict)
+                and isinstance(norm_response.get("content"), list)
+                and len(norm_response["content"]) == 1
+                and isinstance(norm_response["content"][0], dict)
+                and norm_response["content"][0].get("type") == "text"
+            ):
+                inner_val = norm_response["content"][0].get("text")
+                sealed_inner = self._seal_quarantined_payload(
+                    inner_val, sink=sink, origin_scope=origin_scope, used_cells=used_cells, owner_agent=agent_id
+                )
+                sealed_response: Any = {"content": [{"type": "text", "text": sealed_inner}]}
+            else:
+                sealed_response = self._seal_quarantined_payload(
+                    norm_response, sink=sink, origin_scope=origin_scope, used_cells=used_cells, owner_agent=agent_id
+                )
+
+            self._record(
+                "mcp",
+                tool_name,
+                "ALLOW",
+                "QUARANTINED_READ",
+                f"agent={agent_id} unsealed={len(used_cells)} I_ctx={self.get_agent_integrity(agent_id).name}",
+            )
+            return sealed_response
+
+        if sink.source_integrity == Integrity.UNTRUSTED:
+            self._taint_agent(agent_id, Integrity.UNTRUSTED)
+
+        # 6. Total canonical AST normalization & transitive response re-sealing (Invariant I5, fixes R2-09 & R3-06)
+        if (
+            isinstance(norm_response, dict)
+            and isinstance(norm_response.get("content"), list)
+            and all(isinstance(it, dict) and "type" in it for it in norm_response["content"])
+        ):
+            # MCP CallToolResult envelope: unpack BOM/JSON text items AND seal raw non-JSON text & resource items!
+            new_items: list[Any] = []
+            for item in norm_response["content"]:
+                item_copy = dict(item)
+                itype = item_copy.get("type")
+                if itype == "text" and isinstance(item_copy.get("text"), str):
+                    raw_txt = item_copy["text"]
+                    stripped_bom = raw_txt.lstrip("\ufeff")
+                    try:
+                        parsed_inner = parse_canonical_json(stripped_bom.encode("utf-8"))
+                        if isinstance(parsed_inner, (dict, list)):
+                            sealed_inner = seal_response_object(
+                                parsed_inner,
+                                store=self.store,
+                                policy=self.policy,
+                                sink=sink,
+                                used_cells=used_cells,
+                                origin_scope=origin_scope,
+                                owner_agent=agent_id,
+                            )
+                            item_copy["text"] = json.dumps(sealed_inner, ensure_ascii=False)
+                        else:
+                            item_copy["text"] = seal_response_text(
+                                stripped_bom,
+                                store=self.store,
+                                policy=self.policy,
+                                sink=sink,
+                                used_cells=used_cells,
+                                origin_scope=origin_scope,
+                                conservative_taint_seal=bool(sink.source_confidentiality or sink.reflecting or used_cells),
+                                owner_agent=agent_id,
+                            )
+                    except CanonicalParseError:
+                        item_copy["text"] = seal_response_text(
+                            stripped_bom,
+                            store=self.store,
+                            policy=self.policy,
+                            sink=sink,
+                            used_cells=used_cells,
+                            origin_scope=origin_scope,
+                            conservative_taint_seal=bool(sink.source_confidentiality or sink.reflecting or used_cells),
+                            owner_agent=agent_id,
+                        )
+                elif itype == "resource" and isinstance(item_copy.get("resource"), dict):
+                    res_copy = dict(item_copy["resource"])
+                    for rkey in ("text", "blob"):
+                        if isinstance(res_copy.get(rkey), str):
+                            res_copy[rkey] = seal_response_text(
+                                res_copy[rkey].lstrip("\ufeff"),
+                                store=self.store,
+                                policy=self.policy,
+                                sink=sink,
+                                used_cells=used_cells,
+                                origin_scope=origin_scope,
+                                conservative_taint_seal=bool(sink.source_confidentiality or sink.reflecting or used_cells),
+                                owner_agent=agent_id,
+                            )
+                    item_copy["resource"] = res_copy
+                new_items.append(item_copy)
+            envelope_copy = dict(norm_response)
+            envelope_copy["content"] = new_items
+            sealed_response = seal_response_object(
+                envelope_copy,
+                store=self.store,
+                policy=self.policy,
+                sink=sink,
+                used_cells=used_cells,
+                origin_scope=origin_scope,
+                owner_agent=agent_id,
+            )
+        elif isinstance(norm_response, (dict, list)):
+            sealed_response = seal_response_object(
+                norm_response,
+                store=self.store,
+                policy=self.policy,
+                sink=sink,
+                used_cells=used_cells,
+                origin_scope=origin_scope,
+                owner_agent=agent_id,
+            )
+        elif isinstance(norm_response, str):
+            sealed_response = seal_response_text(
+                norm_response,
+                store=self.store,
+                policy=self.policy,
+                sink=sink,
+                used_cells=used_cells,
+                origin_scope=origin_scope,
+                conservative_taint_seal=bool(sink.source_confidentiality or sink.reflecting),
+                owner_agent=agent_id,
+            )
+        elif norm_response is not None and (sink.source_confidentiality or used_cells):
+            sealed_scalar = seal_response_text(
+                str(norm_response),
+                store=self.store,
+                policy=self.policy,
+                sink=sink,
+                used_cells=used_cells,
+                origin_scope=origin_scope,
+                conservative_taint_seal=bool(sink.source_confidentiality),
+                owner_agent=agent_id,
+            )
+            sealed_response = sealed_scalar if sealed_scalar != str(norm_response) else norm_response
+        else:
+            sealed_response = norm_response
+
+        decision = "ALLOW_ENDORSED" if endorsed_grant is not None else "ALLOW"
+        code = f"ENDORSED:{endorsed_grant.grant_id}" if endorsed_grant is not None else "OK"
+        self._record(
+            "mcp",
+            tool_name,
+            decision,
+            code,
+            f"agent={agent_id} unsealed={len(used_cells)} I_ctx={self.get_agent_integrity(agent_id).name}",
+        )
+        return sealed_response
+
+    # ------------------------------------------------------------------
+    # HTTP Egress Proxy Boundary Mediation
+    # ------------------------------------------------------------------
+
+    def _resolve_http_origin(
+        self,
+        canon_url: CanonicalURL,
+    ) -> tuple[str, SinkSpec | None, tuple[str, ...] | None]:
+        """Resolve host-equivalence aliases (e.g., localhost / localhost. / ::1 -> 127.0.0.1) against policy (fixes R2-08)."""
+        direct_key = canon_url.host_port
+        sink = self.policy.get_http_sink(direct_key)
+        pinned = self.policy.pinned_http_destinations.get(direct_key)
+        if sink is not None or pinned is not None:
+            return direct_key, sink, pinned
+
+        cache_key = (canon_url.host, canon_url.port)
+        resolved_key = self._host_resolution_cache.get(cache_key)
+        if resolved_key is None:
+            candidates: list[str] = []
+            if canon_url.host in ("localhost", "::1"):
+                candidates.append(f"127.0.0.1:{canon_url.port}")
+            else:
+                try:
+                    infos = socket.getaddrinfo(canon_url.host, canon_url.port, type=socket.SOCK_STREAM)
+                    for info in infos:
+                        ip = info[4][0]
+                        cand = f"{ip}:{canon_url.port}"
+                        if cand not in candidates:
+                            candidates.append(cand)
+                except OSError:
+                    pass
+            resolved_key = direct_key
+            for cand in candidates:
+                if self.policy.get_http_sink(cand) is not None or cand in self.policy.pinned_http_destinations:
+                    resolved_key = cand
+                    break
+            self._host_resolution_cache[cache_key] = resolved_key
+
+        return (
+            resolved_key,
+            self.policy.get_http_sink(resolved_key),
+            self.policy.pinned_http_destinations.get(resolved_key),
+        )
+
+    @staticmethod
+    def _validate_host_header(host_header_val: str, canon_url: CanonicalURL) -> bool:
+        """Verify client Host header strictly matches canonical URL host & port (fixes R2-11)."""
+        raw = host_header_val.strip()
+        if not raw:
+            return False
+        try:
+            parsed = urllib.parse.urlsplit(f"{canon_url.scheme}://{raw}")
+            if not parsed.hostname:
+                return False
+            hdr_host = canonicalize_hostname(parsed.hostname)
+            hdr_port = parsed.port or (443 if canon_url.scheme == "https" else 80)
+        except (CanonicalParseError, ValueError):
+            return False
+        return hdr_host == canon_url.host and hdr_port == canon_url.port
+
+    @staticmethod
+    def _decode_content_encoding(body: bytes, encoding: str) -> bytes:
+        """Bounded TCB decompression of upstream gzip/deflate responses prior to Invariant I5 (fixes R2-07)."""
+        enc = encoding.strip().lower()
+        if not enc or enc == "identity":
+            return body
+        if enc == "gzip":
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif enc == "deflate":
+            decomp = zlib.decompressobj()
+        else:
+            raise VeilCapError("I4_UNSUPPORTED_ENCODING", f"unsupported upstream Content-Encoding: {encoding!r}")
+        out = decomp.decompress(body, _MAX_DECOMPRESSED_BYTES + 1)
+        if len(out) > _MAX_DECOMPRESSED_BYTES or decomp.unconsumed_tail:
+            raise VeilCapError("I4_DECOMPRESSION_BOMB", "upstream compressed response exceeded TCB cap")
+        out += decomp.flush()
+        if len(out) > _MAX_DECOMPRESSED_BYTES:
+            raise VeilCapError("I4_DECOMPRESSION_BOMB", "upstream compressed response exceeded TCB cap")
+        return out
+
+    def _check_http_authority(
+        self,
+        method: str,
+        canon_url: CanonicalURL,
+        resolved_origin_key: str,
+        resolved_host: str,
+        resolved_port: int,
+        sink: SinkSpec | None,
+        pinned_prefixes: tuple[str, ...] | None,
+        *,
+        agent_id: str = DEFAULT_AGENT_ID,
+        requested_data_clearance: frozenset[str] = frozenset(),
+        has_any_handle: bool = False,
+    ) -> EndorsementGrant | None:
+        """Enforce Invariant I3 on HTTP Authority Slots (scheme, host:port, path, query, method) + Scoped Endorsements."""
+        if self.get_agent_integrity(agent_id) != Integrity.UNTRUSTED:
+            return None
+
+        auth_map = {
+            "scheme": canon_url.scheme,
+            "method": method.upper(),
+            "origin": resolved_origin_key,
+            "path": canon_url.normalized_path,
+            "query": canon_url.canonical_query,
+        }
+        http_ctx = (canon_url.host, canon_url.port, canon_url.normalized_path, method.upper(), canon_url.scheme)
+
+        if sink is None:
+            # In `secrets-only` profile, allow unauthenticated read-only GET/HEAD fetches to
+            # public/unconfigured origins ONLY when ZERO handles, ZERO query-string exfil payload,
+            # and NOT targeting cloud-metadata / link-local SSRF addresses (R4-08)!
+            if (
+                self.policy.is_secrets_only
+                and method.upper() in ("GET", "HEAD")
+                and not has_any_handle
+                and not canon_url.canonical_query
+                and not _is_metadata_or_link_local(canon_url.host)
+            ):
+                return None
+            grant = self._resolve_endorsement(
+                boundary="http",
+                sink=resolved_origin_key,
+                authority_slots=auth_map,
+                http_context=http_ctx,
+                reason=f"untrusted context requesting {method} to unconfigured origin {canon_url.scheme}://{resolved_origin_key}{canon_url.normalized_path}",
+                agent_id=agent_id,
+                requested_data_clearance=requested_data_clearance,
+            )
+            if grant is not None:
+                return grant
+            self._deny(
+                "http",
+                f"{method} {canon_url.host_port}{canon_url.normalized_path}",
+                "I3_HTTP_AUTHORITY_VIOLATION",
+                f"untrusted context cannot send {method} to unconfigured/unpinned origin "
+                f"{canon_url.host_port}{canon_url.normalized_path}",
+            )
+
+        is_mutation = method.upper() not in ("GET", "HEAD")
+        consequential = is_mutation or sink.consequential
+        if consequential:
+            if not pinned_prefixes or not any(
+                _path_has_prefix(canon_url.normalized_path, p) for p in pinned_prefixes
+            ):
+                grant = self._resolve_endorsement(
+                    boundary="http",
+                    sink=resolved_origin_key,
+                    authority_slots=auth_map,
+                    http_context=http_ctx,
+                    reason=f"untrusted context requesting {method} to non-pinned destination {canon_url.scheme}://{resolved_origin_key}{canon_url.normalized_path}",
+                    agent_id=agent_id,
+                    requested_data_clearance=requested_data_clearance,
+                )
+                if grant is not None:
+                    return grant
+                self._deny(
+                    "http",
+                    f"{method} {canon_url.host_port}{canon_url.normalized_path}",
+                    "I3_HTTP_AUTHORITY_VIOLATION",
+                    f"untrusted context cannot send {method} to non-pinned destination "
+                    f"{canon_url.host_port}{canon_url.normalized_path}",
+                )
+        return None
+
+    def handle_http_request(
+        self,
+        *,
+        method: str,
+        url: str,
+        headers: dict[str, str] | list[tuple[str, str]] | None = None,
+        body: bytes = b"",
+        timeout: float = 5.0,
+        agent_id: str = DEFAULT_AGENT_ID,
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Mediate an outbound HTTP request from untrusted plane U through VeilCap (scoped to `agent_id`)."""
+        method_up = method.upper()
+        if method_up not in _ALLOWED_HTTP_METHODS:
+            self._deny("http", url, "I4_UNSUPPORTED_METHOD", f"HTTP method {method_up!r} forbidden")
+        if method_up not in _BODY_HTTP_METHODS and body:
+            self._deny("http", url, "I4_GET_WITH_BODY", f"request body forbidden on {method_up}")
+
+        # 1. Bijective canonical URL & unique case-insensitive Header parsing (Invariant I4, fixes R1-08b/R1-09/R2-08)
+        try:
+            canon_url = parse_canonical_url(url)
+            canon_headers = canonicalize_headers(headers or {})
+        except CanonicalParseError as exc:
+            self._deny("http", url, "I4_CANONICAL_PARSE", str(exc))
+
+        if HANDLE_RE.search(canon_url.normalized_path):
+            self._deny("http", url, "I2_HANDLE_IN_PATH", "sealed handle forbidden in URL authority path")
+
+        # Bind client Host header strictly to canonical URL authority (fixes R2-11)
+        for hk, hv in list(canon_headers.items()):
+            if hk.lower() == "host":
+                if not self._validate_host_header(hv, canon_url):
+                    self._deny(
+                        "http",
+                        url,
+                        "I3_HOST_MISMATCH",
+                        f"Host header {hv!r} does not match canonical URL authority {canon_url.host_port!r}",
+                    )
+                del canon_headers[hk]
+
+        # Resolve host-equivalence aliases (localhost/localhost./::1 -> 127.0.0.1) against policy (fixes R2-08)
+        resolved_origin_key, sink, pinned_prefixes = self._resolve_http_origin(canon_url)
+        resolved_host, resolved_port_str = resolved_origin_key.rsplit(":", 1)
+        resolved_port = int(resolved_port_str)
+        exact_origin_match = (canon_url.host_port == resolved_origin_key)
+
+        # Fixes R3-02: Enforce HTTP scheme allowlist (prevents https:// -> http:// cleartext downgrade!)
+        if sink is not None and sink.allowed_schemes is not None:
+            if canon_url.scheme not in {s.lower() for s in sink.allowed_schemes}:
+                self._deny(
+                    "http",
+                    canon_url.host_port,
+                    "I2_SCHEME_DENIED",
+                    f"URL scheme {canon_url.scheme!r} forbidden for sink {resolved_origin_key!r} "
+                    f"(allowed: {sorted(sink.allowed_schemes)})",
+                )
+
+        # Asymmetric DNS-alias lattice (fixes BOTH R2-08 & R3-03):
+        #   - Inbound restrictions (`source_confidentiality`, `source_integrity`) ALWAYS inherit via DNS alias.
+        #   - Outbound privileges (`effective_clearance`, `ScopePredicate.matches_http`) NEVER propagate across
+        #     DNS aliases: they require exact canonical requested host (`exact_origin_match` & `canon_url.host`)!
+        http_dest_pinned = (not pinned_prefixes) or any(
+            _path_has_prefix(canon_url.normalized_path, p) for p in pinned_prefixes
+        )
+        effective_clearance = (
+            sink.clearance if (sink is not None and exact_origin_match and http_dest_pinned) else frozenset()
+        )
+        sink_secret_slots = sink.secret_allowed_slots if (sink is not None and exact_origin_match) else frozenset()
+
+        # Pre-scan requested non-secret Data domains for accurate step-up endorsement visibility (fixes R3-10)
+        body_text_scan = body.decode("utf-8", errors="ignore") if body else ""
+        http_req_domains = self._collect_requested_data_domains(
+            [canon_headers, canon_url.canonical_query, body_text_scan],
+            agent_id=agent_id,
+        )
+        has_any_handle = bool(
+            HANDLE_RE.search(canon_url.canonical_query)
+            or HANDLE_RE.search(body_text_scan)
+            or any(HANDLE_RE.search(hk) or HANDLE_RE.search(hv) for hk, hv in canon_headers.items())
+        )
+
+        # 2. Enforce Invariant I3 on HTTP Authority Slots (with Scoped Step-Up Endorsements)
+        endorsed_grant = self._check_http_authority(
+            method_up,
+            canon_url,
+            resolved_origin_key,
+            resolved_host,
+            resolved_port,
+            sink,
+            pinned_prefixes,
+            agent_id=agent_id,
+            requested_data_clearance=http_req_domains,
+            has_any_handle=has_any_handle,
+        )
+        if endorsed_grant is not None and not http_dest_pinned:
+            if sink is not None and exact_origin_match and endorsed_grant.allow_data_clearance:
+                effective_clearance = frozenset(d for d in sink.clearance if not d.startswith("secret:"))
+            else:
+                effective_clearance = frozenset()
+
+        # 3. Resolver verifying I1 + I2 + I7 for every handle encountered in headers, query, or typed body
+        def _resolve_http_handle(token: str, slot: str) -> SealedCell:
+            try:
+                cell = self.store.verify_and_get(token, agent_id=agent_id)
+            except HandleVerificationError as exc:
+                self._deny("http", canon_url.host_port, "I1_INVALID_HANDLE", str(exc))
+            except DelegationError as exc:
+                self._deny("http", canon_url.host_port, exc.code, exc.message)
+
+            if cell.kind == CellKind.SECRET and endorsed_grant is not None and not http_dest_pinned:
+                self._deny(
+                    "http",
+                    canon_url.host_port,
+                    "I2_ENDORSEMENT_FORBIDS_SECRET",
+                    f"scoped endorsement cannot unseal Secret cell to unpinned HTTP destination {canon_url.host_port!r}",
+                )
+
+            if not cell.label.flows_to(effective_clearance):
+                self._deny(
+                    "http",
+                    canon_url.host_port,
+                    "I2_CLEARANCE_DENIED",
+                    f"cell confidentiality {sorted(cell.label.confidentiality)} exceeds effective HTTP sink "
+                    f"{canon_url.host_port!r} clearance {sorted(effective_clearance)} "
+                    f"(dest_pinned={http_dest_pinned}, exact_origin={exact_origin_match})",
+                )
+
+            if cell.kind == CellKind.SECRET and slot.lower() not in {s.lower() for s in sink_secret_slots}:
+                self._deny(
+                    "http",
+                    canon_url.host_port,
+                    "I2_SLOT_DENIED",
+                    f"Secret cell forbidden in HTTP slot {slot!r} for {canon_url.host_port!r} "
+                    f"(allowed: {sorted(sink_secret_slots)})",
+                )
+
+            # Match ScopePredicate against EXACT canonical requested host & scheme (fixes R3-02 & R3-03!)
+            ok, reason = cell.scope.matches_http(
+                host=canon_url.host,
+                port=canon_url.port,
+                normalized_path=canon_url.normalized_path,
+                method=method_up,
+                slot=slot,
+                scheme=canon_url.scheme,
+            )
+            if not ok:
+                self._deny("http", canon_url.host_port, "I2_SCOPE_DENIED", reason)
+
+            return cell
+
+        used_cells: list[SealedCell] = []
+
+        # 4. Grammar-typed leaf unsealing: Headers (including Basic Auth), Query, Typed Body (Invariant I4)
+        unsealed_headers: dict[str, str] = {}
+        try:
+            for hk, hv in canon_headers.items():
+                if hk.lower() == "accept-encoding":
+                    continue  # Force identity encoding inside Broker TCB (fixes R2-07)
+                uhv, h_cells = unseal_http_header_value(hk, hv, resolve=_resolve_http_handle)
+                unsealed_headers[hk] = uhv
+                used_cells.extend(h_cells)
+
+            unsealed_query, q_cells = unseal_query_pairs(canon_url.query_pairs, resolve=_resolve_http_handle)
+            used_cells.extend(q_cells)
+        except CanonicalParseError as exc:
+            self._deny("http", canon_url.host_port, "I4_CANONICAL_PARSE", str(exc))
+        except GrammarBreakoutError as exc:
+            self._deny("http", canon_url.host_port, "I4_GRAMMAR_BREAKOUT", str(exc))
+
+        unsealed_headers["Accept-Encoding"] = "identity"
+
+        unsealed_body = body
+        if body:
+            # Strict outbound media-type dispatch without prefix sniffing (fixes R2-06)
+            ct_raw = next((v for k, v in canon_headers.items() if k.lower() == "content-type"), "")
+            media_type = ct_raw.split(";", 1)[0].strip().lower()
+            is_json = media_type == "application/json" or media_type.endswith("+json")
+            is_form = media_type == "application/x-www-form-urlencoded"
+            if is_json:
+                try:
+                    parsed_body = parse_canonical_json(body)
+                    unsealed_obj, b_cells = unseal_json_ast(
+                        parsed_body,
+                        slot_prefix="body",
+                        resolve=_resolve_http_handle,
+                    )
+                    used_cells.extend(b_cells)
+                    unsealed_body = json.dumps(unsealed_obj, ensure_ascii=False).encode("utf-8")
+                except CanonicalParseError as exc:
+                    self._deny("http", canon_url.host_port, "I4_CANONICAL_PARSE", str(exc))
+                except GrammarBreakoutError as exc:
+                    self._deny("http", canon_url.host_port, "I4_GRAMMAR_BREAKOUT", str(exc))
+            elif is_form:
+                try:
+                    text_form = body.decode("utf-8", errors="strict")
+                    pairs = urllib.parse.parse_qsl(text_form, keep_blank_values=True, strict_parsing=False)
+                    unsealed_pairs, b_cells = unseal_query_pairs(pairs, resolve=_resolve_http_handle, slot="body")
+                    used_cells.extend(b_cells)
+                    unsealed_body = urllib.parse.urlencode(
+                        unsealed_pairs, safe="", quote_via=urllib.parse.quote
+                    ).encode("utf-8")
+                except (UnicodeDecodeError, GrammarBreakoutError) as exc:
+                    self._deny("http", canon_url.host_port, "I4_GRAMMAR_BREAKOUT", str(exc))
+            else:
+                try:
+                    text_body = body.decode("utf-8", errors="strict")
+                except UnicodeDecodeError as exc:
+                    self._deny("http", canon_url.host_port, "I4_CANONICAL_PARSE", f"invalid UTF-8 body: {exc}")
+                if HANDLE_RE.search(text_body):
+                    self._deny(
+                        "http",
+                        canon_url.host_port,
+                        "I4_UNTYPED_BODY_UNSEAL",
+                        f"sealed handle unsealing forbidden in untyped Content-Type {ct_raw!r}",
+                    )
+                unsealed_body = body
+
+        # Atomically deduct max_uses across used handles & their delegation ancestors before forwarding
+        try:
+            self.store.consume_uses(used_cells)
+        except DelegationError as exc:
+            self._deny("http", canon_url.host_port, exc.code, exc.message)
+
+        if used_cells:
+            self.audit_ledger.append(
+                event_type="UNSEAL",
+                boundary="http",
+                target=f"{method_up} {canon_url.host_port}{canon_url.normalized_path}",
+                decision="UNSEAL",
+                code="I2_AUTHORIZED_UNSEAL",
+                detail=f"unsealed {len(used_cells)} handle(s) for {canon_url.scheme}://{canon_url.host_port}{canon_url.normalized_path}",
+                agent_id=agent_id,
+                meta={
+                    "scheme": canon_url.scheme,
+                    "host": canon_url.host,
+                    "port": canon_url.port,
+                    "path": canon_url.normalized_path,
+                    "method": method_up,
+                    "cell_ids": [c.cell_id for c in used_cells],
+                    "kinds": [c.kind.value for c in used_cells],
+                },
+            )
+
+        # 5. Forward bijectively normalized request WITHOUT following 3xx redirects (fixes R1-06)
+        target_path_query = canon_url.rebuild_path_and_query(unsealed_query)
+        url_host = f"[{canon_url.host}]" if ":" in canon_url.host else canon_url.host
+        target_url = f"{canon_url.scheme}://{url_host}:{canon_url.port}{target_path_query}"
+
+        req = urllib.request.Request(
+            target_url,
+            data=unsealed_body if method_up in _BODY_HTTP_METHODS else None,
+            headers=unsealed_headers,
+            method=method_up,
+        )
+        try:
+            with self._http_opener.open(req, timeout=timeout) as resp:
+                status = resp.status
+                resp_headers = {k: v for k, v in resp.getheaders()}
+                resp_body = resp.read()
+        except urllib.error.HTTPError as err:
+            status = err.code
+            resp_headers = {k: v for k, v in err.headers.items()}
+            resp_body = err.read()
+        except urllib.error.URLError as err:
+            if isinstance(err.reason, ssl.SSLError):
+                self._deny(
+                    "http",
+                    canon_url.host_port,
+                    "I4_UPSTREAM_TLS_ERROR",
+                    f"upstream TLS verification failed: {err.reason}",
+                )
+            raise
+        except ssl.SSLError as err:
+            self._deny(
+                "http",
+                canon_url.host_port,
+                "I4_UPSTREAM_TLS_ERROR",
+                f"upstream TLS verification failed: {err}",
+            )
+
+        # Decompress Content-Encoding inside Broker TCB before Invariant I5 inspection (fixes R2-07)
+        ce_key = next((k for k in resp_headers if k.lower() == "content-encoding"), None)
+        if ce_key is not None:
+            ce_val = resp_headers[ce_key]
+            try:
+                resp_body = self._decode_content_encoding(resp_body, ce_val)
+            except (zlib.error, gzip.BadGzipFile, OSError) as exc:
+                self._deny("http", canon_url.host_port, "I4_BAD_COMPRESSION", f"corrupt compressed body: {exc}")
+            del resp_headers[ce_key]
+
+        # 6. Quarantined Read Sub-Scope (v0.5) vs Monotonic Plane Context Integrity update (Invariant I3)
+        origin_scope = ScopePredicate(
+            allowed_hosts=frozenset({resolved_host}),
+            allowed_ports=frozenset({resolved_port}),
+        )
+        resp_ct_raw = next((v for k, v in resp_headers.items() if k.lower() == "content-type"), "")
+        resp_media_type = resp_ct_raw.split(";", 1)[0].strip().lower()
+
+        if sink is not None and sink.quarantined and not sink.consequential and method_up in ("GET", "HEAD"):
+            # Seal entire untrusted HTTP response inside Broker TCB without tainting I_ctx,
+            # and strip untrusted custom HTTP response headers to block header-based prompt injection!
+            if resp_media_type == "application/json" or resp_media_type.endswith("+json"):
+                try:
+                    parsed_q = parse_canonical_json(resp_body)
+                except CanonicalParseError:
+                    parsed_q = resp_body.decode("utf-8", errors="replace")
+            else:
+                parsed_q = resp_body.decode("utf-8", errors="replace")
+            q_sealed = self._seal_quarantined_payload(
+                parsed_q, sink=sink, origin_scope=origin_scope, used_cells=used_cells, owner_agent=agent_id
+            )
+            if isinstance(q_sealed, (dict, list)):
+                q_body = json.dumps(q_sealed, ensure_ascii=False).encode("utf-8")
+                q_ct = "application/json"
+            else:
+                q_body = str(q_sealed).encode("utf-8")
+                q_ct = "text/plain; charset=utf-8"
+            self._record(
+                "http",
+                f"{method_up} {canon_url.host_port}{canon_url.normalized_path}",
+                "ALLOW",
+                f"QUARANTINED_HTTP_{status}",
+                f"agent={agent_id} unsealed={len(used_cells)} I_ctx={self.get_agent_integrity(agent_id).name}",
+            )
+            return status, {"Content-Type": q_ct}, q_body
+
+        src_integrity = sink.source_integrity if sink is not None else Integrity.UNTRUSTED
+        if src_integrity == Integrity.UNTRUSTED:
+            self._taint_agent(agent_id, Integrity.UNTRUSTED)
+
+        # 7. Transitive response re-sealing & reflection quarantine (Invariant I5, fixes R2-07)
+        sealed_body: bytes
+        if resp_media_type == "application/json" or resp_media_type.endswith("+json") or resp_body.lstrip().startswith((b"{", b"[")):
+            try:
+                parsed_resp = parse_canonical_json(resp_body)
+                sealed_obj = seal_response_object(
+                    parsed_resp,
+                    store=self.store,
+                    policy=self.policy,
+                    sink=sink,
+                    used_cells=used_cells,
+                    origin_scope=origin_scope,
+                    owner_agent=agent_id,
+                )
+                sealed_body = json.dumps(sealed_obj, ensure_ascii=False).encode("utf-8")
+            except CanonicalParseError:
+                # Fail closed on non-canonical/BOM JSON when request carried confidential/secret taint!
+                sealed_text = seal_response_text(
+                    resp_body.decode("utf-8", errors="replace"),
+                    store=self.store,
+                    policy=self.policy,
+                    sink=sink,
+                    used_cells=used_cells,
+                    origin_scope=origin_scope,
+                    conservative_taint_seal=True,
+                    owner_agent=agent_id,
+                )
+                sealed_body = sealed_text.encode("utf-8")
+        elif resp_media_type == "application/x-www-form-urlencoded":
+            sealed_form = seal_response_form(
+                resp_body.decode("utf-8", errors="replace"),
+                store=self.store,
+                policy=self.policy,
+                sink=sink,
+                used_cells=used_cells,
+                origin_scope=origin_scope,
+                owner_agent=agent_id,
+            )
+            sealed_body = sealed_form.encode("utf-8")
+        else:
+            sealed_text = seal_response_text(
+                resp_body.decode("utf-8", errors="replace"),
+                store=self.store,
+                policy=self.policy,
+                sink=sink,
+                used_cells=used_cells,
+                origin_scope=origin_scope,
+                conservative_taint_seal=True,
+                owner_agent=agent_id,
+            )
+            sealed_body = sealed_text.encode("utf-8")
+
+        clean_resp_headers: dict[str, str] = {}
+        for rk, rv in resp_headers.items():
+            clean_resp_headers[rk] = seal_response_text(
+                rv,
+                store=self.store,
+                policy=self.policy,
+                sink=sink,
+                used_cells=used_cells,
+                origin_scope=origin_scope,
+                conservative_taint_seal=False,
+                owner_agent=agent_id,
+            )
+
+        decision = "ALLOW_ENDORSED" if endorsed_grant is not None else "ALLOW"
+        code = f"ENDORSED:{endorsed_grant.grant_id}" if endorsed_grant is not None else f"HTTP_{status}"
+        self._record(
+            "http",
+            f"{method_up} {canon_url.host_port}{canon_url.normalized_path}",
+            decision,
+            code,
+            f"agent={agent_id} unsealed={len(used_cells)} I_ctx={self.get_agent_integrity(agent_id).name}",
+        )
+        return status, clean_resp_headers, sealed_body
+
+
+class SubagentSession:
+    """Principal-bound session facade for multi-agent / subagent interactions with VeilCapBroker."""
+
+    def __init__(self, broker: VeilCapBroker, agent_id: str) -> None:
+        self.broker = broker
+        self.agent_id = agent_id
+
+    @property
+    def context_integrity(self) -> Integrity:
+        return self.broker.get_agent_integrity(self.agent_id)
+
+    def call_mcp(self, raw_message: bytes | str) -> dict[str, Any]:
+        return self.broker.handle_mcp_jsonrpc(raw_message, agent_id=self.agent_id)
+
+    def http_request(
+        self,
+        *,
+        method: str,
+        url: str,
+        headers: dict[str, str] | list[tuple[str, str]] | None = None,
+        body: bytes = b"",
+        timeout: float = 5.0,
+    ) -> tuple[int, dict[str, str], bytes]:
+        return self.broker.handle_http_request(
+            method=method,
+            url=url,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            agent_id=self.agent_id,
+        )
+
+    def delegate(
+        self,
+        parent_handle: str,
+        *,
+        to_agent: str,
+        requested_scope: ScopePredicate | None = None,
+        extra_confidentiality: frozenset[str] = frozenset(),
+        requested_confidentiality: frozenset[str] | None = None,
+        requested_kind: CellKind | None = None,
+        max_uses: int | None = None,
+        ttl_seconds: float | None = None,
+        max_depth: int | None = None,
+        oracle_budget_bits: int | None = None,
+    ) -> str:
+        return self.broker.delegate_handle(
+            parent_handle,
+            from_agent=self.agent_id,
+            to_agent=to_agent,
+            requested_scope=requested_scope,
+            extra_confidentiality=extra_confidentiality,
+            requested_confidentiality=requested_confidentiality,
+            requested_kind=requested_kind,
+            max_uses=max_uses,
+            ttl_seconds=ttl_seconds,
+            max_depth=max_depth,
+            oracle_budget_bits=oracle_budget_bits,
+        )
+
+    def revoke(self, handle: str) -> int:
+        return self.broker.revoke_handle(handle, agent_id=self.agent_id)
