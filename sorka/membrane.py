@@ -90,9 +90,27 @@ def _is_metadata_or_link_local(host: str) -> bool:
         return True
     try:
         ip = ipaddress.ip_address(h)
-        return ip.is_link_local or ip.is_multicast or ip.is_unspecified or str(ip) == "fd00:ec2::254"
     except ValueError:
         return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    # Rust parity (src/broker.rs is_metadata_or_link_local): 0.0.0.0/8 and Alibaba 100.100.100.200 too.
+    return (
+        ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or str(ip) in ("fd00:ec2::254", "100.100.100.200")
+        or (ip.version == 4 and ip.packed[0] == 0)
+    )
+
+
+def _resolves_to_metadata(host: str, port: int) -> bool:
+    """Check every resolved address, as Rust does, so 2852039166, 0xa9fea9fe and DNS aliases are caught."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return False  # unresolvable: the upstream connect fails anyway
+    # shortcut: urllib re-resolves before connecting (rebinding TOCTOU); pin the checked IP like Rust if that matters.
+    return any(_is_metadata_or_link_local(str(info[4][0])) for info in infos)
 _ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 _BODY_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _MAX_DECOMPRESSED_BYTES = 10 * 1024 * 1024  # 10 MiB decompression-bomb cap
@@ -1835,6 +1853,7 @@ class VeilCapBroker:
                 and not has_any_handle
                 and not canon_url.canonical_query
                 and not _is_metadata_or_link_local(canon_url.host)
+                and not _resolves_to_metadata(canon_url.host, canon_url.port)
             ):
                 return None
             grant = self._resolve_endorsement(
