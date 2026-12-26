@@ -1299,12 +1299,8 @@ fn json_unescape(text: &str) -> (String, bool) {
             Some('t') => out.push('\t'),
             Some('b') => out.push('\x08'),
             Some('f') => out.push('\x0c'),
-            Some(o) => {
-                if o != '\u{feff}' {
-                    out.push(o);
-                }
-            }
-            None => {}
+            Some('\u{feff}') | None => {}
+            Some(o) => out.push(o),
         }
     }
     let has_fm = quote_starts

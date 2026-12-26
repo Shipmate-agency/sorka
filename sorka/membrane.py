@@ -32,6 +32,7 @@ from .canonical import (
     unseal_http_header_value,
     unseal_json_ast,
     unseal_query_pairs,
+    validate_header_name_value,
 )
 from .endorse import EndorsementCallback, EndorsementGrant, EndorsementLedger, EndorsementRequest
 from .inkscrub import has_html_vectors, scrub_json_value, scrub_untrusted_text
@@ -104,16 +105,55 @@ def _is_metadata_or_link_local(host: str) -> bool:
 
 
 def _resolves_to_metadata(host: str, port: int) -> bool:
-    """Check every resolved address, as Rust does, so 2852039166, 0xa9fea9fe and DNS aliases are caught."""
+    """Check every resolved address, failing closed if DNS resolution fails or returns no addresses."""
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
-        return False  # unresolvable: the upstream connect fails anyway
+        return True  # fail-closed: cannot verify host is non-metadata/non-link-local
+    if not infos:
+        return True
     # shortcut: urllib re-resolves before connecting (rebinding TOCTOU); pin the checked IP like Rust if that matters.
     return any(_is_metadata_or_link_local(str(info[4][0])) for info in infos)
+
+
 _ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 _BODY_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-_MAX_DECOMPRESSED_BYTES = 10 * 1024 * 1024  # 10 MiB decompression-bomb cap
+MAX_UPSTREAM_RESPONSE_BYTES = 20 * 1024 * 1024  # 20 MiB upstream response cap (matches src/broker.rs)
+_MAX_DECOMPRESSED_BYTES = 20 * 1024 * 1024  # 20 MiB decompression-bomb cap (matches src/broker.rs)
+_UPSTREAM_READ_CHUNK_BYTES = 65536
+_MAX_RESPONSE_HEADERS = 256
+_MAX_RESPONSE_HEADER_BYTES = 65536
+_SINGLETON_RESPONSE_HEADERS = frozenset(
+    {
+        "content-length",
+        "transfer-encoding",
+        "content-encoding",
+        "content-type",
+        "location",
+        "content-range",
+    }
+)
+_STRIPPED_RESPONSE_HEADERS = frozenset(
+    {
+        "transfer-encoding",
+        "content-length",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "upgrade",
+        "content-encoding",
+    }
+)
+
+
+class _ResponseHeadersDict(dict):
+    """Case-deduplicated dict of I5-inspected response headers preserving ordered multi-header pairs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.raw_pairs: list[tuple[str, str]] = []
 
 
 class VeilCapError(Exception):
@@ -1799,22 +1839,195 @@ class VeilCapBroker:
     @staticmethod
     def _decode_content_encoding(body: bytes, encoding: str) -> bytes:
         """Bounded TCB decompression of upstream gzip/deflate responses prior to Invariant I5 (fixes R2-07)."""
-        enc = encoding.strip().lower()
-        if not enc or enc == "identity":
+        stripped = encoding.strip()
+        if not stripped:
             return body
-        if enc == "gzip":
-            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        elif enc == "deflate":
-            decomp = zlib.decompressobj()
-        else:
+        codings = [part.strip().lower() for part in stripped.split(",")]
+        if any(not c for c in codings) or len(codings) > 4:
             raise VeilCapError("I4_UNSUPPORTED_ENCODING", f"unsupported upstream Content-Encoding: {encoding!r}")
-        out = decomp.decompress(body, _MAX_DECOMPRESSED_BYTES + 1)
-        if len(out) > _MAX_DECOMPRESSED_BYTES or decomp.unconsumed_tail:
-            raise VeilCapError("I4_DECOMPRESSION_BOMB", "upstream compressed response exceeded TCB cap")
-        out += decomp.flush()
-        if len(out) > _MAX_DECOMPRESSED_BYTES:
-            raise VeilCapError("I4_DECOMPRESSION_BOMB", "upstream compressed response exceeded TCB cap")
-        return out
+        for enc in codings:
+            if enc not in ("identity", "gzip", "deflate"):
+                raise VeilCapError("I4_UNSUPPORTED_ENCODING", f"unsupported upstream Content-Encoding: {encoding!r}")
+        if not body:
+            return body
+        current = body
+        for enc in reversed(codings):
+            if enc == "identity":
+                continue
+            if enc == "gzip":
+                out_parts: list[bytes] = []
+                out_total = 0
+                pending = current
+                while True:
+                    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    remaining_cap = _MAX_DECOMPRESSED_BYTES - out_total + 1
+                    chunk = decomp.decompress(pending, remaining_cap)
+                    out_total += len(chunk)
+                    if out_total > _MAX_DECOMPRESSED_BYTES or decomp.unconsumed_tail:
+                        raise VeilCapError("I4_DECOMPRESSION_BOMB", "upstream compressed response exceeded TCB cap")
+                    tail = decomp.flush()
+                    out_total += len(tail)
+                    if out_total > _MAX_DECOMPRESSED_BYTES:
+                        raise VeilCapError("I4_DECOMPRESSION_BOMB", "upstream compressed response exceeded TCB cap")
+                    if not decomp.eof:
+                        raise zlib.error("truncated gzip stream")
+                    out_parts.append(chunk)
+                    if tail:
+                        out_parts.append(tail)
+                    if not decomp.unused_data:
+                        break
+                    pending = decomp.unused_data
+                current = b"".join(out_parts)
+            elif enc == "deflate":
+                try:
+                    decomp = zlib.decompressobj()
+                    out = decomp.decompress(current, _MAX_DECOMPRESSED_BYTES + 1)
+                    if len(out) > _MAX_DECOMPRESSED_BYTES or decomp.unconsumed_tail:
+                        raise VeilCapError("I4_DECOMPRESSION_BOMB", "upstream compressed response exceeded TCB cap")
+                    out += decomp.flush()
+                    if not decomp.eof:
+                        raise zlib.error("truncated zlib deflate stream")
+                except zlib.error:
+                    decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                    out = decomp.decompress(current, _MAX_DECOMPRESSED_BYTES + 1)
+                    if len(out) > _MAX_DECOMPRESSED_BYTES or decomp.unconsumed_tail:
+                        raise VeilCapError("I4_DECOMPRESSION_BOMB", "upstream compressed response exceeded TCB cap")
+                    out += decomp.flush()
+                    if not decomp.eof:
+                        raise zlib.error("truncated raw deflate stream")
+                if len(out) > _MAX_DECOMPRESSED_BYTES:
+                    raise VeilCapError("I4_DECOMPRESSION_BOMB", "upstream compressed response exceeded TCB cap")
+                if decomp.unused_data:
+                    raise zlib.error("trailing garbage after deflate stream")
+                current = out
+        return current
+
+    def _read_validated_upstream_response(
+        self,
+        resp_obj: Any,
+        *,
+        status: int,
+        head_request: bool,
+        target_hp: str,
+    ) -> tuple[list[tuple[str, str]], bytes]:
+        """Validate upstream response headers without dict-collapse and read body with bounded chunks."""
+        headers_msg = getattr(resp_obj, "headers", None)
+        if headers_msg is not None and getattr(headers_msg, "defects", None):
+            self._deny("http", target_hp, "I4_INVALID_RESPONSE_HEADER", "malformed upstream HTTP response headers")
+
+        if hasattr(resp_obj, "getheaders"):
+            raw_pairs = list(resp_obj.getheaders())
+        elif headers_msg is not None:
+            raw_pairs = list(headers_msg.items())
+        else:
+            raw_pairs = []
+
+        if len(raw_pairs) >= _MAX_RESPONSE_HEADERS:
+            self._deny(
+                "http",
+                target_hp,
+                "I4_RESPONSE_TOO_LARGE",
+                f"upstream response header count ({len(raw_pairs)}) exceeded TCB cap",
+            )
+
+        validated_pairs: list[tuple[str, str]] = []
+        seen_singletons: dict[str, str] = {}
+        header_bytes = 0
+        for raw_k, raw_v in raw_pairs:
+            rk = str(raw_k)
+            rv = str(raw_v).strip(" \t")
+            header_bytes += len(rk) + len(rv) + 4
+            if header_bytes > _MAX_RESPONSE_HEADER_BYTES:
+                self._deny("http", target_hp, "I4_RESPONSE_TOO_LARGE", "upstream response headers exceeded TCB cap")
+            try:
+                validate_header_name_value(rk, rv)
+            except CanonicalParseError as exc:
+                self._deny("http", target_hp, "I4_INVALID_RESPONSE_HEADER", str(exc))
+            low = rk.lower()
+            if low in _SINGLETON_RESPONSE_HEADERS:
+                if low in seen_singletons:
+                    self._deny(
+                        "http",
+                        target_hp,
+                        "I4_DUPLICATE_RESPONSE_HEADER",
+                        f"duplicate upstream {rk!r} response header rejected",
+                    )
+                seen_singletons[low] = rv
+            validated_pairs.append((rk, rv))
+
+        if "transfer-encoding" in seen_singletons and "content-length" in seen_singletons:
+            self._deny(
+                "http",
+                target_hp,
+                "I4_AMBIGUOUS_RESPONSE_FRAMING",
+                "ambiguous upstream Transfer-Encoding with Content-Length rejected",
+            )
+
+        expected_cl: int | None = None
+        if "content-length" in seen_singletons:
+            cl_raw = seen_singletons["content-length"]
+            if not cl_raw or not all("0" <= ch <= "9" for ch in cl_raw):
+                self._deny(
+                    "http",
+                    target_hp,
+                    "I4_INVALID_RESPONSE_HEADER",
+                    f"invalid upstream Content-Length: {cl_raw!r}",
+                )
+            expected_cl = int(cl_raw)
+
+        has_body = (not head_request) and (status not in (204, 304)) and not (100 <= status < 200)
+        if not has_body:
+            return validated_pairs, b""
+
+        max_bytes = MAX_UPSTREAM_RESPONSE_BYTES
+        if expected_cl is not None and expected_cl > max_bytes:
+            self._deny(
+                "http",
+                target_hp,
+                "I4_RESPONSE_TOO_LARGE",
+                f"upstream Content-Length ({expected_cl}) exceeds TCB cap ({max_bytes} bytes)",
+            )
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            to_read = min(_UPSTREAM_READ_CHUNK_BYTES, max_bytes - total + 1)
+            try:
+                chunk = resp_obj.read(to_read)
+            except TypeError:
+                chunk = resp_obj.read()
+                total += len(chunk)
+                if total > max_bytes:
+                    self._deny(
+                        "http",
+                        target_hp,
+                        "I4_RESPONSE_TOO_LARGE",
+                        f"upstream HTTP response body exceeded TCB cap ({max_bytes} bytes)",
+                    )
+                if chunk:
+                    chunks.append(chunk)
+                break
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                self._deny(
+                    "http",
+                    target_hp,
+                    "I4_RESPONSE_TOO_LARGE",
+                    f"upstream HTTP response body exceeded TCB cap ({max_bytes} bytes)",
+                )
+            chunks.append(chunk)
+
+        if expected_cl is not None and total != expected_cl:
+            self._deny(
+                "http",
+                target_hp,
+                "I4_UPSTREAM_IO",
+                f"truncated upstream HTTP body: expected {expected_cl} bytes, got {total}",
+            )
+
+        return validated_pairs, b"".join(chunks)
 
     def _check_http_authority(
         self,
@@ -2157,12 +2370,26 @@ class VeilCapBroker:
         try:
             with self._http_opener.open(req, timeout=timeout) as resp:
                 status = resp.status
-                resp_headers = {k: v for k, v in resp.getheaders()}
-                resp_body = resp.read()
+                resp_header_pairs, resp_body = self._read_validated_upstream_response(
+                    resp,
+                    status=status,
+                    head_request=(method_up == "HEAD"),
+                    target_hp=canon_url.host_port,
+                )
         except urllib.error.HTTPError as err:
-            status = err.code
-            resp_headers = {k: v for k, v in err.headers.items()}
-            resp_body = err.read()
+            try:
+                status = err.code
+                resp_header_pairs, resp_body = self._read_validated_upstream_response(
+                    err,
+                    status=status,
+                    head_request=(method_up == "HEAD"),
+                    target_hp=canon_url.host_port,
+                )
+            finally:
+                try:
+                    err.close()
+                except Exception:
+                    pass
         except urllib.error.URLError as err:
             if isinstance(err.reason, ssl.SSLError):
                 self._deny(
@@ -2180,22 +2407,38 @@ class VeilCapBroker:
                 f"upstream TLS verification failed: {err}",
             )
 
-        # Decompress Content-Encoding inside Broker TCB before Invariant I5 inspection (fixes R2-07)
-        ce_key = next((k for k in resp_headers if k.lower() == "content-encoding"), None)
-        if ce_key is not None:
-            ce_val = resp_headers[ce_key]
+        # Decompress ALL Content-Encoding occurrences inside Broker TCB before Invariant I5 inspection (fixes R2-07)
+        ce_values = [rv for rk, rv in resp_header_pairs if rk.lower() == "content-encoding"]
+        if len(ce_values) > 1:
+            self._deny(
+                "http",
+                canon_url.host_port,
+                "I4_DUPLICATE_RESPONSE_HEADER",
+                "duplicate upstream Content-Encoding response header rejected",
+            )
+        if ce_values:
             try:
-                resp_body = self._decode_content_encoding(resp_body, ce_val)
+                resp_body = self._decode_content_encoding(resp_body, ce_values[0])
+            except VeilCapError as exc:
+                self._deny("http", canon_url.host_port, exc.code, exc.message)
             except (zlib.error, gzip.BadGzipFile, OSError) as exc:
                 self._deny("http", canon_url.host_port, "I4_BAD_COMPRESSION", f"corrupt compressed body: {exc}")
-            del resp_headers[ce_key]
+            resp_header_pairs = [(rk, rv) for rk, rv in resp_header_pairs if rk.lower() != "content-encoding"]
 
         # 6. Quarantined Read Sub-Scope (v0.5) vs Monotonic Plane Context Integrity update (Invariant I3)
         origin_scope = ScopePredicate(
             allowed_hosts=frozenset({resolved_host}),
             allowed_ports=frozenset({resolved_port}),
         )
-        resp_ct_raw = next((v for k, v in resp_headers.items() if k.lower() == "content-type"), "")
+        ct_values = [rv for rk, rv in resp_header_pairs if rk.lower() == "content-type"]
+        if len(ct_values) > 1:
+            self._deny(
+                "http",
+                canon_url.host_port,
+                "I4_DUPLICATE_RESPONSE_HEADER",
+                "duplicate upstream Content-Type response header rejected",
+            )
+        resp_ct_raw = ct_values[0] if ct_values else ""
         resp_media_type = resp_ct_raw.split(";", 1)[0].strip().lower()
 
         if sink is not None and sink.quarantined and not sink.consequential and method_up in ("GET", "HEAD"):
@@ -2235,11 +2478,7 @@ class VeilCapBroker:
             http_ink_vectors: dict[str, int] = {}
             # M4 + Round-4 fix: Always scrub declared textual/JSON/XML/SVG responses (even with NUL bytes!);
             # otherwise skip only genuine binary magic headers or NUL-bearing payloads without HTML/JSON markers.
-            resp_ct_full = ""
-            for hk, hv in resp_headers.items():
-                if hk.lower() == "content-type":
-                    resp_ct_full = hv.lower()
-                    break
+            resp_ct_full = resp_ct_raw.lower()
             resp_ct = resp_ct_full.split(";", 1)[0].strip()
             declared_textual = (
                 resp_ct.startswith("text/")
@@ -2281,10 +2520,15 @@ class VeilCapBroker:
                     http_ink_stripped = n_obj
                     http_ink_vectors = v_obj
                     if is_utf16:
-                        for hk in list(resp_headers.keys()):
-                            if hk.lower() == "content-type":
-                                media = resp_headers[hk].split(";", 1)[0].strip() or "text/plain"
-                                resp_headers[hk] = f"{media}; charset=utf-8"
+                        resp_header_pairs = [
+                            (
+                                rk,
+                                f"{rv.split(';', 1)[0].strip() or 'text/plain'}; charset=utf-8",
+                            )
+                            if rk.lower() == "content-type"
+                            else (rk, rv)
+                            for rk, rv in resp_header_pairs
+                        ]
                 if http_ink_stripped > 0:
                         self._record(
                             "http",
@@ -2365,9 +2609,25 @@ class VeilCapBroker:
             )
             sealed_body = sealed_text.encode("utf-8")
 
-        clean_resp_headers: dict[str, str] = {}
-        for rk, rv in resp_headers.items():
-            clean_resp_headers[rk] = seal_response_text(
+        clean_resp_headers = _ResponseHeadersDict()
+        seen_resp_keys: dict[str, str] = {}
+        for rk, rv in resp_header_pairs:
+            low = rk.lower()
+            if low in _STRIPPED_RESPONSE_HEADERS:
+                continue
+            safe_k = seal_response_text(
+                rk,
+                store=self.store,
+                policy=self.policy,
+                sink=sink,
+                used_cells=used_cells,
+                origin_scope=origin_scope,
+                conservative_taint_seal=False,
+                owner_agent=agent_id,
+            )
+            if safe_k != rk:
+                continue
+            safe_v = seal_response_text(
                 rv,
                 store=self.store,
                 policy=self.policy,
@@ -2377,6 +2637,14 @@ class VeilCapBroker:
                 conservative_taint_seal=False,
                 owner_agent=agent_id,
             )
+            clean_resp_headers.raw_pairs.append((rk, safe_v))
+            canon_k = seen_resp_keys.get(low)
+            if canon_k is None:
+                seen_resp_keys[low] = rk
+                clean_resp_headers[rk] = safe_v
+            else:
+                sep = "; " if low == "set-cookie" else ", "
+                clean_resp_headers[canon_k] = f"{clean_resp_headers[canon_k]}{sep}{safe_v}"
 
         decision = "ALLOW_ENDORSED" if endorsed_grant is not None else "ALLOW"
         code = f"ENDORSED:{endorsed_grant.grant_id}" if endorsed_grant is not None else f"HTTP_{status}"

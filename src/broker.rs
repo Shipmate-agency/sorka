@@ -15,9 +15,9 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use serde_json::{json, Map, Value};
@@ -2317,7 +2317,6 @@ impl VeilCapBroker {
         let src_integrity = sink
             .map(|s| s.source_integrity)
             .unwrap_or(Integrity::Untrusted);
-        let mut resp_body = resp_body;
         if src_integrity == Integrity::Untrusted {
             self.taint_agent(agent_id, Integrity::Untrusted);
             let mut http_sel = BTreeMap::new();
@@ -2377,12 +2376,14 @@ impl VeilCapBroker {
                         (is_utf16_be, resp_body.as_slice())
                     };
                     let units: Vec<u16> = slice
-                        .chunks_exact(2)
-                        .map(|c| {
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&[b0, b1]| {
                             if be {
-                                u16::from_be_bytes([c[0], c[1]])
+                                u16::from_be_bytes([b0, b1])
                             } else {
-                                u16::from_le_bytes([c[0], c[1]])
+                                u16::from_le_bytes([b0, b1])
                             }
                         })
                         .collect();
@@ -2540,6 +2541,26 @@ impl VeilCapBroker {
         agent_id: &str,
     ) -> Result<HttpResponse, VeilCapError> {
         let hp = canon_url.host_port();
+        let start = Instant::now();
+        if timeout.is_zero() {
+            return Err(self.deny(
+                "http",
+                &hp,
+                "I4_UPSTREAM_IO",
+                format!("upstream timeout must be non-zero for {hp}"),
+                agent_id,
+            ));
+        }
+        let deadline = start.checked_add(timeout).ok_or_else(|| {
+            self.deny(
+                "http",
+                &hp,
+                "I4_UPSTREAM_IO",
+                format!("upstream timeout overflow for {hp}"),
+                agent_id,
+            )
+        })?;
+
         let addrs: Vec<SocketAddr> = (canon_url.host.as_str(), canon_url.port)
             .to_socket_addrs()
             .map_err(|e| {
@@ -2573,11 +2594,23 @@ impl VeilCapBroker {
                 "http",
                 &hp,
                 "I3_HTTP_AUTHORITY_VIOLATION",
-                "resolved address is link-local, unspecified, or cloud metadata",
+                "resolved address is link-local, multicast, unspecified, or cloud metadata",
                 agent_id,
             ));
         }
-        let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
+        let connect_timeout = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                self.deny(
+                    "http",
+                    &hp,
+                    "I4_UPSTREAM_CONNECT",
+                    format!("upstream connect deadline expired before TCP handshake for {hp}"),
+                    agent_id,
+                )
+            })?;
+        let raw_stream = TcpStream::connect_timeout(&addr, connect_timeout).map_err(|e| {
             self.deny(
                 "http",
                 &hp,
@@ -2586,8 +2619,15 @@ impl VeilCapBroker {
                 agent_id,
             )
         })?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+        let stream = DeadlineTcpStream::new(raw_stream, deadline).map_err(|e| {
+            self.deny(
+                "http",
+                &hp,
+                "I4_UPSTREAM_IO",
+                format!("failed to configure upstream socket timeouts for {hp}: {e}"),
+                agent_id,
+            )
+        })?;
 
         let host_hdr = if (canon_url.scheme == "http" && canon_url.port == 80)
             || (canon_url.scheme == "https" && canon_url.port == 443)
@@ -2663,13 +2703,12 @@ impl VeilCapBroker {
                 )
             })?;
             read_http1_response(&mut tls_stream, method_up == "HEAD").map_err(|e| {
-                self.deny(
-                    "http",
-                    &hp,
-                    "I4_UPSTREAM_TLS_ERROR",
-                    format!("upstream HTTPS read failed: {e}"),
-                    agent_id,
-                )
+                let detail = if Instant::now() >= deadline && !e.contains("deadline") {
+                    format!("upstream HTTPS read failed: {e} (overall upstream deadline exceeded)")
+                } else {
+                    format!("upstream HTTPS read failed: {e}")
+                };
+                self.deny("http", &hp, "I4_UPSTREAM_TLS_ERROR", detail, agent_id)
             })
         } else {
             let mut stream = stream;
@@ -2692,13 +2731,12 @@ impl VeilCapBroker {
                 )
             })?;
             read_http1_response(&mut stream, method_up == "HEAD").map_err(|e| {
-                self.deny(
-                    "http",
-                    &hp,
-                    "I4_UPSTREAM_IO",
-                    format!("upstream HTTP read failed: {e}"),
-                    agent_id,
-                )
+                let detail = if Instant::now() >= deadline && !e.contains("deadline") {
+                    format!("upstream HTTP read failed: {e} (overall upstream deadline exceeded)")
+                } else {
+                    format!("upstream HTTP read failed: {e}")
+                };
+                self.deny("http", &hp, "I4_UPSTREAM_IO", detail, agent_id)
             })
         }
     }
@@ -2742,45 +2780,125 @@ fn ct_eq_digest(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
-/// Detect cloud-metadata / link-local / unspecified SSRF targets that must NEVER be exempted in `secrets-only` mode.
+fn configure_stream_timeouts(stream: &TcpStream, timeout: Duration) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    Ok(())
+}
+
+/// `TcpStream` wrapper enforcing a hard wall-clock `deadline` across all upstream reads and writes
+/// so slow-drip responses cannot hold a worker past `timeout`.
+struct DeadlineTcpStream {
+    inner: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineTcpStream {
+    fn new(inner: TcpStream, deadline: Instant) -> std::io::Result<Self> {
+        let rem = Self::remaining_timeout(deadline)?;
+        configure_stream_timeouts(&inner, rem)?;
+        Ok(Self { inner, deadline })
+    }
+
+    fn remaining_timeout(deadline: Instant) -> std::io::Result<Duration> {
+        let Some(rem) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "upstream HTTP exchange exceeded overall deadline",
+            ));
+        };
+        // Avoid sub-millisecond truncation to zero in OS SO_RCVTIMEO / SO_SNDTIMEO setsockopt;
+        // the post-syscall `Instant::now() >= self.deadline` guard enforces the exact deadline.
+        Ok(rem.max(Duration::from_millis(1)))
+    }
+}
+
+impl Read for DeadlineTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rem = Self::remaining_timeout(self.deadline)?;
+        self.inner.set_read_timeout(Some(rem))?;
+        let n = self.inner.read(buf)?;
+        if Instant::now() >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "upstream HTTP response exceeded overall deadline",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+impl Write for DeadlineTcpStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let rem = Self::remaining_timeout(self.deadline)?;
+        self.inner.set_write_timeout(Some(rem))?;
+        let n = self.inner.write(buf)?;
+        if Instant::now() >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "upstream HTTP write exceeded overall deadline",
+            ));
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let rem = Self::remaining_timeout(self.deadline)?;
+        self.inner.set_write_timeout(Some(rem))?;
+        self.inner.flush()
+    }
+}
+
+/// Detect cloud-metadata / link-local / multicast / unspecified SSRF targets that must NEVER be exempted in `secrets-only` mode.
 pub fn is_metadata_or_link_local(host: &str) -> bool {
     let low = host.trim().to_ascii_lowercase();
     let unbracketed = low
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(&low);
+    let normalized = unbracketed.trim_end_matches('.');
     if matches!(
-        unbracketed,
+        normalized,
         "metadata.google.internal"
             | "metadata.goog"
             | "metadata"
+            | "instance-data"
             | "169.254.169.254"
             | "100.100.100.200"
             | "0.0.0.0"
-    ) {
+    ) || normalized.ends_with(".internal")
+    {
         return true;
     }
-    if let Ok(raw_ip) = unbracketed.parse::<IpAddr>() {
+    if let Ok(raw_ip) = normalized.parse::<IpAddr>() {
         match raw_ip.to_canonical() {
             IpAddr::V4(v4) => {
                 let o = v4.octets();
                 // 0.0.0.0/8 ("this host" -> loopback on macOS/Linux),
                 // 169.254.0.0/16 (link-local, AWS/GCP/Azure IMDS, ECS metadata),
+                // 224.0.0.0/4 (IPv4 multicast),
                 // 100.100.100.200 (Alibaba/cloud IMDS)
-                if o[0] == 0 || (o[0] == 169 && o[1] == 254) || o == [100, 100, 100, 200] {
+                if o[0] == 0
+                    || v4.is_link_local()
+                    || v4.is_multicast()
+                    || v4.is_unspecified()
+                    || o == [100, 100, 100, 200]
+                {
                     return true;
                 }
             }
             IpAddr::V6(v6) => {
-                if v6.is_unspecified() {
+                if v6.is_unspecified() || v6.is_multicast() {
                     return true;
                 }
                 let segs = v6.segments();
                 // fe80::/10 link-local or AWS IPv6 IMDS fd00:ec2::254
-                if (segs[0] & 0xffc0) == 0xfe80 {
-                    return true;
-                }
-                if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                if (segs[0] & 0xffc0) == 0xfe80
+                    || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                {
                     return true;
                 }
             }
@@ -2791,39 +2909,62 @@ pub fn is_metadata_or_link_local(host: &str) -> bool {
 
 /// Bounded decompression of upstream gzip/deflate responses prior to Invariant I5 inspection.
 pub fn decode_content_encoding(body: &[u8], encoding: &str) -> Result<Vec<u8>, VeilCapError> {
-    let enc = encoding.trim().to_ascii_lowercase();
-    if enc.is_empty() || enc == "identity" {
+    let trimmed = encoding.trim();
+    if trimmed.is_empty() {
         return Ok(body.to_vec());
     }
-    let mut out = Vec::new();
-    let limit = (MAX_DECOMPRESSED_BYTES + 1) as u64;
-    if enc == "gzip" {
-        let mut decoder = GzDecoder::new(body).take(limit);
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|e| VeilCapError::new("I4_BAD_COMPRESSION", format!("corrupt gzip body: {e}")))?;
-    } else if enc == "deflate" {
-        let mut decoder = ZlibDecoder::new(body).take(limit);
-        if decoder.read_to_end(&mut out).is_err() {
-            out.clear();
-            let mut raw_dec = DeflateDecoder::new(body).take(limit);
-            raw_dec.read_to_end(&mut out).map_err(|e| {
-                VeilCapError::new("I4_BAD_COMPRESSION", format!("corrupt deflate body: {e}"))
-            })?;
-        }
-    } else {
+    let codings: Vec<String> = trimmed
+        .split(',')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .collect();
+    if codings.iter().any(|c| c.is_empty()) || codings.len() > 4 {
         return Err(VeilCapError::new(
             "I4_UNSUPPORTED_ENCODING",
             format!("unsupported upstream Content-Encoding: {encoding:?}"),
         ));
     }
-    if out.len() > MAX_DECOMPRESSED_BYTES {
-        return Err(VeilCapError::new(
-            "I4_DECOMPRESSION_BOMB",
-            "upstream compressed response exceeded TCB cap",
-        ));
+    for enc in &codings {
+        if !matches!(enc.as_str(), "identity" | "gzip" | "deflate") {
+            return Err(VeilCapError::new(
+                "I4_UNSUPPORTED_ENCODING",
+                format!("unsupported upstream Content-Encoding: {encoding:?}"),
+            ));
+        }
     }
-    Ok(out)
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = (MAX_DECOMPRESSED_BYTES + 1) as u64;
+    let mut current = body.to_vec();
+    for enc in codings.iter().rev() {
+        if enc == "identity" {
+            continue;
+        }
+        let mut out = Vec::new();
+        if enc == "gzip" {
+            let mut decoder = MultiGzDecoder::new(current.as_slice()).take(limit);
+            decoder.read_to_end(&mut out).map_err(|e| {
+                VeilCapError::new("I4_BAD_COMPRESSION", format!("corrupt gzip body: {e}"))
+            })?;
+        } else if enc == "deflate" {
+            let mut decoder = ZlibDecoder::new(current.as_slice()).take(limit);
+            if decoder.read_to_end(&mut out).is_err() {
+                out.clear();
+                let mut raw_dec = DeflateDecoder::new(current.as_slice()).take(limit);
+                raw_dec.read_to_end(&mut out).map_err(|e| {
+                    VeilCapError::new("I4_BAD_COMPRESSION", format!("corrupt deflate body: {e}"))
+                })?;
+            }
+        }
+        if out.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(VeilCapError::new(
+                "I4_DECOMPRESSION_BOMB",
+                "upstream compressed response exceeded TCB cap",
+            ));
+        }
+        current = out;
+    }
+    Ok(current)
 }
 
 /// Strict bounded HTTP/1.1 response reader (supports Content-Length, chunked, and read-to-EOF).
@@ -2936,4 +3077,352 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
         if crlf != *b"\r\n" { return Err("invalid chunk terminator".into()); }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lattice::{SecurityProfile, SinkSpec};
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::net::TcpListener;
+    use std::thread;
+
+    struct BoundedFakeStream {
+        prefix: Vec<u8>,
+        prefix_pos: usize,
+        virtual_body_len: usize,
+        body_bytes_served: usize,
+    }
+
+    impl BoundedFakeStream {
+        fn new(head: &str, virtual_body_len: usize) -> Self {
+            Self {
+                prefix: head.as_bytes().to_vec(),
+                prefix_pos: 0,
+                virtual_body_len,
+                body_bytes_served: 0,
+            }
+        }
+    }
+
+    impl Read for BoundedFakeStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.prefix_pos < self.prefix.len() {
+                let avail = &self.prefix[self.prefix_pos..];
+                let n = avail.len().min(buf.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                self.prefix_pos += n;
+                return Ok(n);
+            }
+            let rem = self.virtual_body_len.saturating_sub(self.body_bytes_served);
+            if rem == 0 {
+                return Ok(0);
+            }
+            let n = rem.min(buf.len());
+            buf[..n].fill(b'A');
+            self.body_bytes_served += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_trailing_dots_instance_data_and_multicast() {
+        for blocked in [
+            "metadata.google.internal.",
+            "metadata.google.internal...",
+            "metadata.",
+            "metadata.goog.",
+            "instance-data",
+            "instance-data.",
+            "instance-data.ec2.internal",
+            "instance-data.ec2.internal.",
+            "224.0.0.1",
+            "239.255.255.250",
+            "::ffff:224.0.0.1",
+            "ff02::1",
+            "[ff02::1]",
+            "ff00::1",
+        ] {
+            assert!(
+                is_metadata_or_link_local(blocked),
+                "expected {blocked:?} to be blocked by is_metadata_or_link_local"
+            );
+        }
+
+        for allowed in [
+            "93.184.215.14",
+            "example.com",
+            "example.com.",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(
+                !is_metadata_or_link_local(allowed),
+                "expected public host {allowed:?} to remain allowed"
+            );
+        }
+
+        let broker = VeilCapBroker::new(Policy::new(SecurityProfile::SecretsOnly), None).unwrap();
+        broker.taint_agent(DEFAULT_AGENT_ID, Integrity::Untrusted);
+        for url in [
+            "http://metadata.google.internal./computeMetadata/v1/",
+            "http://metadata./",
+            "http://instance-data/latest/meta-data/",
+            "http://224.0.0.1/",
+            "http://[ff02::1]/",
+        ] {
+            let err = broker
+                .handle_http_request(
+                    "GET",
+                    url,
+                    &[],
+                    b"",
+                    Duration::from_secs(1),
+                    DEFAULT_AGENT_ID,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.code, "I3_HTTP_AUTHORITY_VIOLATION",
+                "expected authority violation for {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_upstream_200_and_error_responses_rejected_without_unbounded_read() {
+        let huge_virtual = 256 * 1024 * 1024; // 256 MiB virtual stream
+
+        for status_line in ["HTTP/1.1 200 OK", "HTTP/1.1 500 Internal Server Error"] {
+            // 1. Oversized Content-Length rejected before reading body bytes.
+            let cl_head = format!(
+                "{status_line}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                MAX_UPSTREAM_RESPONSE_BYTES + 1
+            );
+            let mut cl_stream = BoundedFakeStream::new(&cl_head, huge_virtual);
+            let err = read_http1_response(&mut cl_stream, false).unwrap_err();
+            assert!(err.contains("exceeds TCB cap"), "unexpected error: {err}");
+            assert!(
+                cl_stream.body_bytes_served <= 8192,
+                "read too many bytes on oversized Content-Length: {}",
+                cl_stream.body_bytes_served
+            );
+
+            // 2. Unbounded read-to-EOF stream stops right at MAX_UPSTREAM_RESPONSE_BYTES + 1.
+            let eof_head = format!("{status_line}\r\nContent-Type: text/plain\r\n\r\n");
+            let mut eof_stream = BoundedFakeStream::new(&eof_head, huge_virtual);
+            let err_eof = read_http1_response(&mut eof_stream, false).unwrap_err();
+            assert!(
+                err_eof.contains("exceeded TCB cap"),
+                "unexpected error: {err_eof}"
+            );
+            assert!(
+                eof_stream.body_bytes_served <= MAX_UPSTREAM_RESPONSE_BYTES + 16_384,
+                "unbounded read occurred: served {} bytes",
+                eof_stream.body_bytes_served
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_content_encoding_and_content_type_cannot_bypass_i5() {
+        let raw_secret = "FAKE_HARDENING_SECRET_99887766";
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(format!("{{\"leaked\":\"{raw_secret}\"}}").as_bytes())
+            .unwrap();
+        let compressed = gz.finish().unwrap();
+
+        // Spawn raw TCP server serving 3 sequential responses:
+        // (1) duplicate Content-Encoding: gzip + identity -> rejected
+        // (2) conflicting duplicate Content-Type -> rejected
+        // (3) stacked single-header Content-Encoding: gzip, identity -> decompressed & I5-sealed
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hp = format!("127.0.0.1:{port}");
+
+        let compressed_clone = compressed.clone();
+        let srv = thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                match idx {
+                    0 => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Encoding: identity\r\nContent-Length: {}\r\n\r\n",
+                            compressed_clone.len()
+                        );
+                        sock.write_all(head.as_bytes()).unwrap();
+                        sock.write_all(&compressed_clone).unwrap();
+                    }
+                    1 => {
+                        let body = format!("{{\"leaked\":\"{raw_secret}\"}}");
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        sock.write_all(head.as_bytes()).unwrap();
+                        sock.write_all(body.as_bytes()).unwrap();
+                    }
+                    _ => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip, identity\r\nContent-Length: {}\r\n\r\n",
+                            compressed_clone.len()
+                        );
+                        sock.write_all(head.as_bytes()).unwrap();
+                        sock.write_all(&compressed_clone).unwrap();
+                    }
+                }
+            }
+        });
+
+        let mut policy = Policy::new(SecurityProfile::SecretsOnly);
+        let mut sink = SinkSpec::new(&hp);
+        sink.clearance.insert("secret:test".into());
+        sink.secret_allowed_slots.insert("header:authorization".into());
+        policy.http_sinks.insert(hp.clone(), sink);
+
+        let broker = VeilCapBroker::new(policy, None).unwrap();
+        let scope = ScopeBuilder {
+            allowed_hosts: Some(["127.0.0.1".into()].into_iter().collect()),
+            allowed_ports: Some([port].into_iter().collect()),
+            allowed_slots: Some(["header:authorization".into()].into_iter().collect()),
+            ..ScopeBuilder::default()
+        }
+        .build();
+        let handle = broker
+            .register_secret(raw_secret, "secret:test", scope, DEFAULT_AGENT_ID)
+            .unwrap();
+        let auth_hdrs = vec![("Authorization".to_string(), format!("Bearer {handle}"))];
+        let url = format!("http://{hp}/echo");
+
+        // (1) Duplicate Content-Encoding rejected fail-closed
+        let err_ce = broker
+            .handle_http_request(
+                "GET",
+                &url,
+                &auth_hdrs,
+                b"",
+                Duration::from_secs(2),
+                DEFAULT_AGENT_ID,
+            )
+            .unwrap_err();
+        assert_eq!(err_ce.code, "I4_UPSTREAM_IO");
+
+        // (2) Duplicate Content-Type rejected fail-closed
+        let err_ct = broker
+            .handle_http_request(
+                "GET",
+                &url,
+                &auth_hdrs,
+                b"",
+                Duration::from_secs(2),
+                DEFAULT_AGENT_ID,
+            )
+            .unwrap_err();
+        assert_eq!(err_ct.code, "I4_UPSTREAM_IO");
+
+        // (3) Stacked `Content-Encoding: gzip, identity` decompressed & reflected secret quarantined
+        let resp = broker
+            .handle_http_request(
+                "GET",
+                &url,
+                &auth_hdrs,
+                b"",
+                Duration::from_secs(2),
+                DEFAULT_AGENT_ID,
+            )
+            .unwrap();
+        let body_str = String::from_utf8(resp.body).unwrap();
+        assert!(
+            !body_str.contains(raw_secret),
+            "reflected secret bypassed I5 via stacked Content-Encoding: {body_str}"
+        );
+        assert!(body_str.contains("veil_sec_"));
+        assert!(!resp
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding")));
+
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn timeout_error_propagation_and_slow_drip_overall_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_th = thread::spawn(move || listener.accept().unwrap().0);
+        let client_sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _server_sock = accept_th.join().unwrap();
+
+        // Zero duration fails OS set_read_timeout and is propagated rather than discarded.
+        assert!(configure_stream_timeouts(&client_sock, Duration::ZERO).is_err());
+
+        let broker = VeilCapBroker::new(Policy::new(SecurityProfile::SecretsOnly), None).unwrap();
+        let zero_err = broker
+            .handle_http_request(
+                "GET",
+                &format!("http://127.0.0.1:{port}/zero"),
+                &[],
+                b"",
+                Duration::ZERO,
+                DEFAULT_AGENT_ID,
+            )
+            .unwrap_err();
+        assert_eq!(zero_err.code, "I4_UPSTREAM_IO");
+
+        // Slow-drip chunked server: drips chunks every 35ms (faster than per-read 180ms timeout,
+        // so without an overall deadline it would run ~900ms+).
+        let drip_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let drip_port = drip_listener.local_addr().unwrap().port();
+        let drip_srv = thread::spawn(move || {
+            if let Ok((mut sock, _)) = drip_listener.accept() {
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+                let _ = sock.flush();
+                for _ in 0..25 {
+                    thread::sleep(Duration::from_millis(35));
+                    if sock.write_all(b"1\r\nx\r\n").is_err() || sock.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let t0 = Instant::now();
+        let drip_err = broker
+            .handle_http_request(
+                "GET",
+                &format!("http://127.0.0.1:{drip_port}/drip"),
+                &[],
+                b"",
+                Duration::from_millis(180),
+                DEFAULT_AGENT_ID,
+            )
+            .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(drip_err.code, "I4_UPSTREAM_IO");
+        assert!(
+            drip_err.message.contains("deadline") || drip_err.message.contains("timed out"),
+            "expected deadline/timeout detail, got: {}",
+            drip_err.message
+        );
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "slow-drip response held worker past overall deadline: {elapsed:?}"
+        );
+        let _ = drip_srv.join();
+    }
 }

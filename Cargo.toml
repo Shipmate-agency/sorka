@@ -64,3 +64,7 @@ libc = "0.2"
 
 [profile.release]
 strip = true
+
+[lints.clippy]
+format_in_format_args = "allow"
+useless_format = "allow"

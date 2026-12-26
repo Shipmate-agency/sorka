@@ -21,6 +21,18 @@ from .tls_ca import EphemeralCA
 _MAX_HEADER_LINE = 65536
 _MAX_BODY_BYTES = 20 * 1024 * 1024  # 20 MiB
 _TUNNEL_ALLOWED_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+_UPSTREAM_BAD_GATEWAY_CODES = frozenset(
+    {
+        "I4_RESPONSE_TOO_LARGE",
+        "I4_DECOMPRESSION_BOMB",
+        "I4_BAD_COMPRESSION",
+        "I4_UNSUPPORTED_ENCODING",
+        "I4_DUPLICATE_RESPONSE_HEADER",
+        "I4_INVALID_RESPONSE_HEADER",
+        "I4_AMBIGUOUS_RESPONSE_FRAMING",
+        "I4_UPSTREAM_IO",
+    }
+)
 
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -187,7 +199,8 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
     ) -> None:
         reason = http.client.responses.get(status, "OK")
         lines = [f"HTTP/1.1 {status} {reason}\r\n".encode("ascii")]
-        items = headers.items() if isinstance(headers, dict) else headers
+        raw_pairs = getattr(headers, "raw_pairs", None)
+        items = raw_pairs if raw_pairs is not None else (headers.items() if isinstance(headers, dict) else headers)
         for k, v in items:
             if k.lower() in ("transfer-encoding", "content-length", "connection"):
                 continue
@@ -258,11 +271,15 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
                 body=body,
             )
         except VeilCapError as exc:
-            self._send_deny(exc.code, exc.message, record=False)
+            deny_status = 502 if exc.code in _UPSTREAM_BAD_GATEWAY_CODES else 403
+            self._send_deny(exc.code, exc.message, status=deny_status, record=False)
             return
 
         self.send_response(status)
-        for k, v in resp_headers.items():
+        header_items = getattr(resp_headers, "raw_pairs", None)
+        if header_items is None:
+            header_items = resp_headers.items()
+        for k, v in header_items:
             if k.lower() in ("transfer-encoding", "content-length", "connection"):
                 continue
             self.send_header(k, v)
@@ -500,7 +517,8 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
                         body=body,
                     )
                 except VeilCapError as exc:
-                    self._write_tunnel_deny(wfile, exc.code, exc.message)
+                    deny_status = 502 if exc.code in _UPSTREAM_BAD_GATEWAY_CODES else 403
+                    self._write_tunnel_deny(wfile, exc.code, exc.message, status=deny_status)
                     break
 
                 self._write_tunnel_response(
