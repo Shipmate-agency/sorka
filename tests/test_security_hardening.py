@@ -14,6 +14,7 @@ import json
 import socket
 import sys
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -332,6 +333,83 @@ class SecurityHardeningTests(unittest.TestCase):
             "::ffff:224.0.0.1",
         ):
             self.assertTrue(_is_metadata_or_link_local(blocked), f"expected {blocked!r} to be blocked")
+
+    def test_multi_member_gzip_dos_rejected_and_valid_multi_member_allowed(self) -> None:
+        # 1. Valid 2-member gzip stream (member 1 ends mid-64 KiB chunk) decompresses cleanly
+        two_member = gzip.compress(b'{"part":1,') + gzip.compress(b'"part2":"ok"}')
+        decoded = VeilCapBroker._decode_content_encoding(two_member, "gzip")
+        self.assertEqual(decoded, b'{"part":1,"part2":"ok"}')
+
+        # 2. 5,000 empty gzip members (~100 KiB compressed) rejected fast in O(1) without O(N^2) copies
+        many_members = gzip.compress(b"") * 5_000
+        t0 = time.monotonic()
+        with self.assertRaises(VeilCapError) as ctx:
+            VeilCapBroker._decode_content_encoding(many_members, "gzip")
+        elapsed = time.monotonic() - t0
+        self.assertEqual(ctx.exception.code, "I4_RESPONSE_TOO_LARGE")
+        self.assertLess(elapsed, 0.5, f"multi-member gzip rejection too slow: {elapsed:.3f}s")
+
+        # 3. End-to-end through broker: valid 2-member succeeds, 5,000-member fails closed
+        resp_ok = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Encoding: gzip\r\n"
+            b"Content-Length: " + str(len(two_member)).encode("ascii") + b"\r\n\r\n" + two_member
+        )
+        resp_dos = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Encoding: gzip\r\n"
+            b"Content-Length: " + str(len(many_members)).encode("ascii") + b"\r\n\r\n" + many_members
+        )
+        port, th = _serve_raw_http_responses([resp_ok, resp_dos])
+        broker = VeilCapBroker(Policy(profile=SecurityProfile.SECRETS_ONLY))
+        url = f"http://127.0.0.1:{port}/gz"
+        try:
+            st, hdrs, body = broker.handle_http_request(method="GET", url=url)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(body.decode("utf-8")), {"part": 1, "part2": "ok"})
+            self.assertNotIn("content-encoding", {k.lower() for k in hdrs})
+
+            with self.assertRaises(VeilCapError) as ctx_dos:
+                broker.handle_http_request(method="GET", url=url)
+            self.assertEqual(ctx_dos.exception.code, "I4_RESPONSE_TOO_LARGE")
+        finally:
+            th.join(timeout=2.0)
+
+    def test_unsupported_transfer_encoding_rejected(self) -> None:
+        gz_body = gzip.compress(b"hidden-body")
+        resp_te_gzip = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"Transfer-Encoding: gzip\r\n\r\n" + gz_body
+        )
+        resp_te_gzip_chunked = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"Transfer-Encoding: gzip, chunked\r\n\r\n"
+            b"0\r\n\r\n"
+        )
+        resp_te_chunked = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            b"2\r\nok\r\n0\r\n\r\n"
+        )
+        port, th = _serve_raw_http_responses([resp_te_gzip, resp_te_gzip_chunked, resp_te_chunked])
+        broker = VeilCapBroker(Policy(profile=SecurityProfile.SECRETS_ONLY))
+        url = f"http://127.0.0.1:{port}/te"
+        try:
+            for _ in range(2):
+                with self.assertRaises(VeilCapError) as ctx:
+                    broker.handle_http_request(method="GET", url=url)
+                self.assertEqual(ctx.exception.code, "I4_UNSUPPORTED_ENCODING")
+
+            st, _hdrs, body = broker.handle_http_request(method="GET", url=url)
+            self.assertEqual(st, 200)
+            self.assertEqual(body, b"ok")
+        finally:
+            th.join(timeout=2.0)
 
 
 if __name__ == "__main__":

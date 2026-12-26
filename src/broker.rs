@@ -2818,31 +2818,73 @@ impl DeadlineTcpStream {
 
 impl Read for DeadlineTcpStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let rem = Self::remaining_timeout(self.deadline)?;
-        self.inner.set_read_timeout(Some(rem))?;
-        let n = self.inner.read(buf)?;
-        if Instant::now() >= self.deadline {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "upstream HTTP response exceeded overall deadline",
-            ));
+        loop {
+            let rem = Self::remaining_timeout(self.deadline)?;
+            self.inner.set_read_timeout(Some(rem))?;
+            match self.inner.read(buf) {
+                Ok(n) => {
+                    if Instant::now() >= self.deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream HTTP response exceeded overall deadline",
+                        ));
+                    }
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if Instant::now() >= self.deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream HTTP response exceeded overall deadline",
+                        ));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        Ok(n)
     }
 }
 
 impl Write for DeadlineTcpStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let rem = Self::remaining_timeout(self.deadline)?;
-        self.inner.set_write_timeout(Some(rem))?;
-        let n = self.inner.write(buf)?;
-        if Instant::now() >= self.deadline {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "upstream HTTP write exceeded overall deadline",
-            ));
+        loop {
+            let rem = Self::remaining_timeout(self.deadline)?;
+            self.inner.set_write_timeout(Some(rem))?;
+            match self.inner.write(buf) {
+                Ok(n) => {
+                    if Instant::now() >= self.deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream HTTP write exceeded overall deadline",
+                        ));
+                    }
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if Instant::now() >= self.deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream HTTP write exceeded overall deadline",
+                        ));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -2994,7 +3036,16 @@ fn read_http1_response<R: Read>(stream: &mut R, head_request: bool) -> Result<Ht
         let value = value.trim_matches([' ', '\t']);
         crate::canonical::validate_header_name_value(name, value).map_err(|_| "invalid response header")?;
         let key = name.to_ascii_lowercase();
-        if matches!(key.as_str(), "content-length" | "transfer-encoding" | "content-encoding" | "content-type") && !seen.insert(key.clone()) {
+        if matches!(
+            key.as_str(),
+            "content-length"
+                | "transfer-encoding"
+                | "content-encoding"
+                | "content-type"
+                | "location"
+                | "content-range"
+        ) && !seen.insert(key.clone())
+        {
             return Err("duplicate response framing or representation header".into());
         }
         match key.as_str() {
@@ -3424,5 +3475,66 @@ mod tests {
             "slow-drip response held worker past overall deadline: {elapsed:?}"
         );
         let _ = drip_srv.join();
+    }
+
+    #[test]
+    fn deadline_tcp_stream_returns_timed_out_on_read_and_write_deadlines() {
+        // 1. Read deadline normalizes WouldBlock/TimedOut cleanly to ErrorKind::TimedOut.
+        let read_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let read_port = read_listener.local_addr().unwrap().port();
+        let accept_read = thread::spawn(move || read_listener.accept().unwrap().0);
+        let client_read = TcpStream::connect(("127.0.0.1", read_port)).unwrap();
+        let _server_read = accept_read.join().unwrap();
+
+        let mut d_read =
+            DeadlineTcpStream::new(client_read, Instant::now() + Duration::from_millis(40))
+                .unwrap();
+        let mut buf = [0u8; 64];
+        let read_err = d_read.read(&mut buf).unwrap_err();
+        assert_eq!(read_err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            read_err.to_string().contains("deadline"),
+            "unexpected read error: {read_err}"
+        );
+
+        // 2. Write deadline normalizes WouldBlock/TimedOut cleanly to ErrorKind::TimedOut
+        //    when the peer stops reading and the loopback send buffer fills.
+        let write_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let write_port = write_listener.local_addr().unwrap().port();
+        let accept_write = thread::spawn(move || write_listener.accept().unwrap().0);
+        let client_write = TcpStream::connect(("127.0.0.1", write_port)).unwrap();
+        let _server_write = accept_write.join().unwrap();
+
+        let mut d_write =
+            DeadlineTcpStream::new(client_write, Instant::now() + Duration::from_millis(60))
+                .unwrap();
+        let payload = [b'x'; 65536];
+        let write_err = loop {
+            if let Err(e) = d_write.write_all(&payload) {
+                break e;
+            }
+        };
+        assert_eq!(write_err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            write_err.to_string().contains("deadline"),
+            "unexpected write error: {write_err}"
+        );
+    }
+
+    #[test]
+    fn duplicate_location_and_content_range_rejected() {
+        for raw in [
+            b"HTTP/1.1 302 Found\r\nLocation: https://a.example/\r\nLocation: https://b.example/\r\nContent-Length: 0\r\n\r\n"
+                .as_slice(),
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/4\r\nContent-Range: bytes 2-3/4\r\nContent-Length: 2\r\n\r\nab"
+                .as_slice(),
+        ] {
+            let mut cursor = std::io::Cursor::new(raw);
+            let err = read_http1_response(&mut cursor, false).unwrap_err();
+            assert!(
+                err.contains("duplicate"),
+                "expected duplicate header rejection, got: {err}"
+            );
+        }
     }
 }

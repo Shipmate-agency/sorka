@@ -120,6 +120,8 @@ _ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELET
 _BODY_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 MAX_UPSTREAM_RESPONSE_BYTES = 20 * 1024 * 1024  # 20 MiB upstream response cap (matches src/broker.rs)
 _MAX_DECOMPRESSED_BYTES = 20 * 1024 * 1024  # 20 MiB decompression-bomb cap (matches src/broker.rs)
+_MAX_GZIP_MEMBERS = 64
+_GZIP_INPUT_CHUNK_BYTES = 65536
 _UPSTREAM_READ_CHUNK_BYTES = 65536
 _MAX_RESPONSE_HEADERS = 256
 _MAX_RESPONSE_HEADER_BYTES = 65536
@@ -1857,26 +1859,46 @@ class VeilCapBroker:
             if enc == "gzip":
                 out_parts: list[bytes] = []
                 out_total = 0
-                pending = current
-                while True:
-                    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                    remaining_cap = _MAX_DECOMPRESSED_BYTES - out_total + 1
-                    chunk = decomp.decompress(pending, remaining_cap)
-                    out_total += len(chunk)
-                    if out_total > _MAX_DECOMPRESSED_BYTES or decomp.unconsumed_tail:
-                        raise VeilCapError("I4_DECOMPRESSION_BOMB", "upstream compressed response exceeded TCB cap")
-                    tail = decomp.flush()
-                    out_total += len(tail)
-                    if out_total > _MAX_DECOMPRESSED_BYTES:
-                        raise VeilCapError("I4_DECOMPRESSION_BOMB", "upstream compressed response exceeded TCB cap")
-                    if not decomp.eof:
-                        raise zlib.error("truncated gzip stream")
-                    out_parts.append(chunk)
-                    if tail:
-                        out_parts.append(tail)
-                    if not decomp.unused_data:
-                        break
-                    pending = decomp.unused_data
+                members = 0
+                with memoryview(current) as view:
+                    total_len = len(view)
+                    offset = 0
+                    while offset < total_len:
+                        members += 1
+                        if members > _MAX_GZIP_MEMBERS:
+                            raise VeilCapError(
+                                "I4_RESPONSE_TOO_LARGE",
+                                f"upstream gzip response exceeded member cap ({_MAX_GZIP_MEMBERS})",
+                            )
+                        start_offset = offset
+                        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        while not decomp.eof and offset < total_len:
+                            end = min(offset + _GZIP_INPUT_CHUNK_BYTES, total_len)
+                            remaining_cap = _MAX_DECOMPRESSED_BYTES - out_total + 1
+                            chunk = decomp.decompress(view[offset:end], remaining_cap)
+                            out_total += len(chunk)
+                            if out_total > _MAX_DECOMPRESSED_BYTES or decomp.unconsumed_tail:
+                                raise VeilCapError(
+                                    "I4_DECOMPRESSION_BOMB",
+                                    "upstream compressed response exceeded TCB cap",
+                                )
+                            if chunk:
+                                out_parts.append(chunk)
+                            offset = end
+                        tail = decomp.flush()
+                        out_total += len(tail)
+                        if out_total > _MAX_DECOMPRESSED_BYTES:
+                            raise VeilCapError(
+                                "I4_DECOMPRESSION_BOMB",
+                                "upstream compressed response exceeded TCB cap",
+                            )
+                        if not decomp.eof:
+                            raise zlib.error("truncated gzip stream")
+                        if tail:
+                            out_parts.append(tail)
+                        offset -= len(decomp.unused_data)
+                        if offset <= start_offset:
+                            raise zlib.error("gzip stream made no progress")
                 current = b"".join(out_parts)
             elif enc == "deflate":
                 try:
@@ -1962,6 +1984,16 @@ class VeilCapBroker:
                 "I4_AMBIGUOUS_RESPONSE_FRAMING",
                 "ambiguous upstream Transfer-Encoding with Content-Length rejected",
             )
+
+        if "transfer-encoding" in seen_singletons:
+            te_val = seen_singletons["transfer-encoding"].strip().lower()
+            if te_val != "chunked":
+                self._deny(
+                    "http",
+                    target_hp,
+                    "I4_UNSUPPORTED_ENCODING",
+                    f"unsupported upstream Transfer-Encoding: {seen_singletons['transfer-encoding']!r}",
+                )
 
         expected_cl: int | None = None
         if "content-length" in seen_singletons:
