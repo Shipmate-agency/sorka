@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
@@ -39,6 +42,207 @@ def _strip_double_dash(cmd: list[str]) -> list[str]:
 def _resolve_endorse_mode(mode: str | None) -> EndorsementCallback | None:
     if mode == "interactive":
         return interactive_cli_endorser
+    return None
+
+
+def _normalize_path_component(component: str) -> str:
+    """Normalize a path component with macOS APFS Unicode NFD decomposition + case-folding."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", component).casefold())
+
+
+@dataclass(frozen=True)
+class _PathIdentity:
+    label: str
+    raw_path: Path
+    resolved: Path
+    norm_parts: tuple[str, ...]
+    target_inode: tuple[int, int] | None
+    target_is_dir: bool
+    ancestor_key: tuple[int, int, tuple[str, ...]] | None
+    invalid_parent: Path | None
+
+
+def _build_path_identity(label: str, raw: str | Path) -> _PathIdentity:
+    raw_str = os.fspath(raw)
+    if "\x00" in raw_str:
+        raise ValueError(f"invalid path for {label}: embedded null byte")
+    raw_path = Path(raw_str)
+    try:
+        resolved = raw_path.resolve(strict=False)
+    except OSError:
+        resolved = Path(os.path.abspath(raw_path))
+
+    norm_parts = tuple(_normalize_path_component(part) for part in resolved.parts)
+
+    target_inode: tuple[int, int] | None = None
+    target_is_dir = False
+    try:
+        st = os.stat(resolved)
+        target_inode = (st.st_dev, st.st_ino)
+        target_is_dir = stat.S_ISDIR(st.st_mode)
+    except OSError:
+        pass
+
+    tail_rev: list[str] = [_normalize_path_component(resolved.name)] if resolved.name else []
+    cur = resolved.parent
+    ancestor_key: tuple[int, int, tuple[str, ...]] | None = None
+    invalid_parent: Path | None = None
+    while True:
+        try:
+            anc_st = os.stat(cur)
+            if not stat.S_ISDIR(anc_st.st_mode):
+                invalid_parent = cur
+            else:
+                ancestor_key = (anc_st.st_dev, anc_st.st_ino, tuple(reversed(tail_rev)))
+            break
+        except OSError:
+            if cur.parent == cur:
+                break
+            if cur.name:
+                tail_rev.append(_normalize_path_component(cur.name))
+            cur = cur.parent
+
+    return _PathIdentity(
+        label=label,
+        raw_path=raw_path,
+        resolved=resolved,
+        norm_parts=norm_parts,
+        target_inode=target_inode,
+        target_is_dir=target_is_dir,
+        ancestor_key=ancestor_key,
+        invalid_parent=invalid_parent,
+    )
+
+
+def _paths_conflict(a: _PathIdentity, b: _PathIdentity) -> bool:
+    if a.target_inode is not None and b.target_inode is not None and a.target_inode == b.target_inode:
+        return True
+    if a.ancestor_key is not None and b.ancestor_key is not None:
+        if a.ancestor_key == b.ancestor_key:
+            return True
+        if a.ancestor_key[0] == b.ancestor_key[0] and a.ancestor_key[1] == b.ancestor_key[1]:
+            ta, tb = a.ancestor_key[2], b.ancestor_key[2]
+            t_min = min(len(ta), len(tb))
+            if t_min > 0 and len(ta) != len(tb) and ta[:t_min] == tb[:t_min]:
+                return True
+    if a.norm_parts == b.norm_parts:
+        return True
+    min_len = min(len(a.norm_parts), len(b.norm_parts))
+    if min_len >= 2 and len(a.norm_parts) != len(b.norm_parts) and a.norm_parts[:min_len] == b.norm_parts[:min_len]:
+        return True
+    return False
+
+
+def _derive_receipt_output_paths(
+    receipt_path: str | Path,
+    audit_ledger_path: str | Path | None = None,
+) -> list[tuple[str, str | Path]]:
+    r_str = os.fspath(receipt_path)
+    if "\x00" in r_str:
+        raise ValueError("invalid path for --receipt: embedded null byte")
+    r_path = Path(r_str)
+    stem = r_path.with_suffix("") if r_path.suffix == ".json" else r_path
+    outputs: list[tuple[str, str | Path]] = [
+        ("--receipt", r_path),
+        ("--receipt (derived .html)", Path(f"{stem}.html")),
+        ("--receipt (derived .key)", Path(f"{stem}.key")),
+    ]
+    if audit_ledger_path:
+        outputs.append(("--audit-ledger", audit_ledger_path))
+    else:
+        outputs.append(("--receipt (derived .ledger.jsonl)", Path(f"{stem}.ledger.jsonl")))
+    return outputs
+
+
+def _collect_cli_io_paths(
+    args: argparse.Namespace,
+    *,
+    default_subcommand: str | None = None,
+) -> tuple[list[tuple[str, str | Path]], list[tuple[str, str | Path]]]:
+    subcommand = getattr(args, "subcommand", None) or default_subcommand
+    outputs: list[tuple[str, str | Path]] = []
+    inputs: list[tuple[str, str | Path]] = []
+
+    if subcommand == "discover":
+        if getattr(args, "output", None):
+            outputs.append(("--output", args.output))
+        if getattr(args, "emit_wrapped_mcp", None):
+            outputs.append(("--emit-wrapped-mcp", args.emit_wrapped_mcp))
+    elif subcommand == "init":
+        if getattr(args, "output", None):
+            outputs.append(("--output", args.output))
+        if getattr(args, "upstream_ca", None):
+            inputs.append(("--upstream-ca", args.upstream_ca))
+    elif subcommand in ("run", "wrap"):
+        receipt = getattr(args, "receipt", None)
+        audit_ledger = getattr(args, "audit_ledger", None)
+        if receipt:
+            outputs.extend(_derive_receipt_output_paths(receipt, audit_ledger))
+        elif audit_ledger:
+            outputs.append(("--audit-ledger", audit_ledger))
+
+        if getattr(args, "policy", None):
+            inputs.append(("--policy", args.policy))
+        if getattr(args, "upstream_ca", None):
+            inputs.append(("--upstream-ca", args.upstream_ca))
+        if subcommand == "wrap":
+            cwd = Path.cwd().resolve()
+            env_file = getattr(args, "env_file", None)
+            if env_file:
+                inputs.append(("--env-file", env_file))
+            elif (cwd / ".env").exists():
+                inputs.append(("./.env", cwd / ".env"))
+
+            schema_file = getattr(args, "schema_file", None)
+            if schema_file:
+                inputs.append(("--schema-file", schema_file))
+            elif (cwd / ".env.schema").exists():
+                inputs.append(("./.env.schema", cwd / ".env.schema"))
+
+    return outputs, inputs
+
+
+def _check_output_conflicts(
+    args: argparse.Namespace,
+    *,
+    default_subcommand: str | None = None,
+) -> str | None:
+    try:
+        raw_outputs, raw_inputs = _collect_cli_io_paths(args, default_subcommand=default_subcommand)
+        if not raw_outputs:
+            return None
+        out_ids = [_build_path_identity(label, path) for label, path in raw_outputs]
+        in_ids = [_build_path_identity(label, path) for label, path in raw_inputs]
+    except ValueError as exc:
+        return str(exc)
+
+    for out_id in out_ids:
+        if out_id.target_is_dir:
+            return f"output path conflict: {out_id.label} ('{out_id.raw_path}') points to an existing directory"
+        if out_id.invalid_parent is not None:
+            return (
+                f"output path conflict: {out_id.label} ('{out_id.raw_path}') "
+                f"traverses non-directory '{out_id.invalid_parent}'"
+            )
+
+    for idx, first in enumerate(out_ids):
+        for second in out_ids[idx + 1 :]:
+            if _paths_conflict(first, second):
+                return (
+                    f"output path conflict between {first.label} ('{first.raw_path}') "
+                    f"and {second.label} ('{second.raw_path}')"
+                )
+
+    for out_id in out_ids:
+        for in_id in in_ids:
+            if in_id.target_is_dir:
+                continue
+            if _paths_conflict(out_id, in_id):
+                return (
+                    f"output path conflict between {out_id.label} ('{out_id.raw_path}') "
+                    f"and input {in_id.label} ('{in_id.raw_path}')"
+                )
+
     return None
 
 
@@ -123,6 +327,11 @@ def _build_sanitized_child_env(
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    if not getattr(args, "_output_conflicts_checked", False):
+        conflict_err = _check_output_conflicts(args, default_subcommand="run")
+        if conflict_err is not None:
+            print(f"sorka run: {conflict_err}", file=sys.stderr)
+            return 2
     command = _strip_double_dash(args.command)
     if not command:
         print("sorka run: missing target command after '--'", file=sys.stderr)
@@ -282,6 +491,11 @@ def _cmd_mcp_http_proxy(args: argparse.Namespace) -> int:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
+    if not getattr(args, "_output_conflicts_checked", False):
+        conflict_err = _check_output_conflicts(args, default_subcommand="init")
+        if conflict_err is not None:
+            print(f"sorka init: {conflict_err}", file=sys.stderr)
+            return 2
     command = _strip_double_dash(args.command)
     if args.upstream:
         tools = inspect_http_mcp_server(args.upstream, upstream_cafile=args.upstream_ca)
@@ -310,6 +524,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_discover(args: argparse.Namespace) -> int:
+    if not getattr(args, "_output_conflicts_checked", False):
+        conflict_err = _check_output_conflicts(args, default_subcommand="discover")
+        if conflict_err is not None:
+            print(f"sorka discover: {conflict_err}", file=sys.stderr)
+            return 2
     profile = SecurityProfile(args.profile)
     report = discover_environment(
         home_dir=args.home,
@@ -481,6 +700,11 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
 
 
 def _cmd_wrap(args: argparse.Namespace) -> int:
+    if not getattr(args, "_output_conflicts_checked", False):
+        conflict_err = _check_output_conflicts(args, default_subcommand="wrap")
+        if conflict_err is not None:
+            print(f"sorka wrap: {conflict_err}", file=sys.stderr)
+            return 2
     command = _strip_double_dash(args.command)
     if not command:
         print("sorka wrap: missing target command after '--'", file=sys.stderr)
@@ -700,6 +924,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_verify.set_defaults(func=_cmd_verify_receipt)
 
     parsed = parser.parse_args(argv)
+    conflict_err = _check_output_conflicts(parsed)
+    if conflict_err is not None:
+        print(f"sorka {parsed.subcommand}: {conflict_err}", file=sys.stderr)
+        return 2
+    setattr(parsed, "_output_conflicts_checked", True)
     return int(parsed.func(parsed))
 
 
