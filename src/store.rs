@@ -1491,6 +1491,11 @@ impl SealedStore {
                 "veil_project forbidden on non-structural text cell".to_string(),
             ));
         }
+        if self.effective_oracle_budget(&inner, &cell) < 1 {
+            return Err(StoreError::OracleBudget(
+                "oracle bit budget exhausted for veil_project".to_string(),
+            ));
+        }
 
         let mut current = match parse_canonical_json(&cell.value) {
             Ok(v) => v,
@@ -1558,6 +1563,19 @@ impl SealedStore {
     ) -> Result<bool, StoreError> {
         let mut inner = self.inner.lock().unwrap();
         let cell = self.verify_and_get_locked(&inner, handle, agent_id)?;
+        if cell.kind == CellKind::Secret {
+            return Err(StoreError::OracleBudget(
+                "oracle inspection strictly forbidden on Secret cells (B_oracle=0)".to_string(),
+            ));
+        }
+        if !matches!(
+            op,
+            "is_non_empty" | "equals" | "startswith" | "contains" | "endswith"
+        ) {
+            return Err(StoreError::Combinator(format!(
+                "unsupported predicate op: {op:?}"
+            )));
+        }
         self.consume_oracle_bits_locked(&mut inner, &cell.cell_id, 1)?;
 
         let text = cell.as_text()?;
@@ -1567,9 +1585,7 @@ impl SealedStore {
             "startswith" => Ok(text.starts_with(arg)),
             "contains" => Ok(text.contains(arg)),
             "endswith" => Ok(text.ends_with(arg)),
-            other => Err(StoreError::Combinator(format!(
-                "unsupported predicate op: {other:?}"
-            ))),
+            _ => unreachable!(),
         }
     }
 }
