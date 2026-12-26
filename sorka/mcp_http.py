@@ -299,7 +299,9 @@ class VeilCapHTTPMCPProxy:
         with self._dispatch_lock:
             if req_id is None:
                 if method == "notifications/initialized":
-                    self._backend.notify(method, params if isinstance(params, dict) else {})
+                    notif_params = params if isinstance(params, dict) else {}
+                    if not self.broker.store.find_handles_in_text(json.dumps(params, ensure_ascii=False)):
+                        self._backend.notify(method, notif_params)
                 return None, 202
 
             if method == "initialize":
@@ -318,7 +320,7 @@ class VeilCapHTTPMCPProxy:
                         403,
                     )
                 init_params = params if isinstance(params, dict) else {}
-                if self.broker.store.find_handles_in_text(json.dumps(init_params, ensure_ascii=False)):
+                if self.broker.store.find_handles_in_text(json.dumps(params, ensure_ascii=False)):
                     return (
                         {
                             "jsonrpc": "2.0",
@@ -432,10 +434,11 @@ class VeilCapHTTPMCPProxy:
             self._server.server_close()
 
     def stop(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
         if self._thread is not None:
+            self._server.shutdown()
             self._thread.join(timeout=2.0)
+            self._thread = None
+        self._server.server_close()
 
 
 class _HTTPMCPHandler(http.server.BaseHTTPRequestHandler):
