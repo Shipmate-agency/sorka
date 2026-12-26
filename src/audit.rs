@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,6 +38,11 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 pub const RECEIPT_VERSION: &str = "2.0";
+pub const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
+pub const MAX_RECEIPT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_LEDGER_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_LEDGER_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LEDGER_ERRORS: usize = 1024;
 
 const AUDIT_SIG_DOMAIN: &[u8] = b"veilcap:audit:v1:";
 const RECEIPT_SIG_DOMAIN: &[u8] = b"veilcap:receipt:v1:";
@@ -760,82 +765,86 @@ impl LedgerStats {
     }
 }
 
-fn aggregate_ledger_stats(records: &[Value]) -> LedgerStats {
-    let mut stats = LedgerStats::default();
-    for rec in records {
-        let etype = rec.get("event_type").and_then(Value::as_str).unwrap_or("");
-        let decision = rec.get("decision").and_then(Value::as_str).unwrap_or("");
-        let code = rec.get("code").and_then(Value::as_str).unwrap_or("");
-        let meta = rec.get("meta").and_then(Value::as_object);
+fn accumulate_ledger_stat(stats: &mut LedgerStats, rec: &Value) {
+    let etype = rec.get("event_type").and_then(Value::as_str).unwrap_or("");
+    let decision = rec.get("decision").and_then(Value::as_str).unwrap_or("");
+    let code = rec.get("code").and_then(Value::as_str).unwrap_or("");
+    let meta = rec.get("meta").and_then(Value::as_object);
 
-        match etype {
-            "SEAL" => {
-                if let Some(kind) = meta.and_then(|m| m.get("kind")).and_then(Value::as_str) {
-                    if kind == "sec" {
-                        stats.secrets_sealed += 1;
-                    } else if kind == "dat" {
-                        stats.data_cells_sealed += 1;
-                    }
-                }
-            }
-            "UNSEAL" => stats.authorized_unseals += 1,
-            "ALLOW_PROVENANCE" => {
-                stats.allows += 1;
-                let mut att = json!({"seq":rec["seq"],"record_hash":rec["record_hash"],"agent_id":rec["agent_id"],"sink":rec["target"]});
-                for key in [
-                    "authority_slot",
-                    "pass_id",
-                    "source_uri",
-                    "source_content_sha256",
-                    "value_sha256",
-                    "grounded_data_slots",
-                    "clean_lineage",
-                    "inkscrub_stripped_chars",
-                    "untrusted_sources_read_count",
-                ] {
-                    att[key] = rec["meta"][key].clone();
-                }
-                stats.provenance_attestations.push(att);
-            }
-            "PROVENANCE_TAG" => stats.provenance_sources_tagged += 1,
-            "PROVENANCE_PASS" if code == "PROVENANCE_PASS_MINTED" => {
-                stats.provenance_passes_minted += 1
-            }
-            "INKSCRUB" => {
-                stats.inkscrub_events += 1;
-                stats.inkscrub_chars_stripped +=
-                    u128::from(rec["meta"]["chars_stripped"].as_u64().unwrap_or_default());
-            }
-            "ALLOW" | "ALLOW_ENDORSED" | "QUARANTINE" => stats.allows += 1,
-            "DENY" | "MCP_RUGPULL_BLOCK" => {
-                stats.attacks_blocked += 1;
-                *stats.blocked_by_code.entry(code.to_string()).or_insert(0) += 1;
-            }
-            "BIBA_TAINT" => stats.biba_taint_events += 1,
-            "ENDORSE" => stats.endorsements_granted += 1,
-            "DELEGATE" => stats.delegations += 1,
-            "REVOKE" => stats.revocations += 1,
-            "MCP_PIN" => {
-                let srv = meta
-                    .and_then(|m| m.get("server_id"))
-                    .and_then(Value::as_str)
-                    .or_else(|| rec.get("target").and_then(Value::as_str));
-                let digest = meta
-                    .and_then(|m| m.get("manifest_sha256"))
-                    .and_then(Value::as_str);
-                if let (Some(s), Some(d)) = (srv, digest) {
-                    stats
-                        .mcp_manifests_verified
-                        .insert(s.to_string(), d.to_string());
-                }
-            }
-            _ => {
-                if decision == "DENY" {
-                    stats.attacks_blocked += 1;
-                    *stats.blocked_by_code.entry(code.to_string()).or_insert(0) += 1;
+    match etype {
+        "SEAL" => {
+            if let Some(kind) = meta.and_then(|m| m.get("kind")).and_then(Value::as_str) {
+                if kind == "sec" {
+                    stats.secrets_sealed += 1;
+                } else if kind == "dat" {
+                    stats.data_cells_sealed += 1;
                 }
             }
         }
+        "UNSEAL" => stats.authorized_unseals += 1,
+        "ALLOW_PROVENANCE" => {
+            stats.allows += 1;
+            let mut att = json!({"seq":rec["seq"],"record_hash":rec["record_hash"],"agent_id":rec["agent_id"],"sink":rec["target"]});
+            for key in [
+                "authority_slot",
+                "pass_id",
+                "source_uri",
+                "source_content_sha256",
+                "value_sha256",
+                "grounded_data_slots",
+                "clean_lineage",
+                "inkscrub_stripped_chars",
+                "untrusted_sources_read_count",
+            ] {
+                att[key] = rec["meta"][key].clone();
+            }
+            stats.provenance_attestations.push(att);
+        }
+        "PROVENANCE_TAG" => stats.provenance_sources_tagged += 1,
+        "PROVENANCE_PASS" if code == "PROVENANCE_PASS_MINTED" => {
+            stats.provenance_passes_minted += 1
+        }
+        "INKSCRUB" => {
+            stats.inkscrub_events += 1;
+            stats.inkscrub_chars_stripped +=
+                u128::from(rec["meta"]["chars_stripped"].as_u64().unwrap_or_default());
+        }
+        "ALLOW" | "ALLOW_ENDORSED" | "QUARANTINE" => stats.allows += 1,
+        "DENY" | "MCP_RUGPULL_BLOCK" => {
+            stats.attacks_blocked += 1;
+            *stats.blocked_by_code.entry(code.to_string()).or_insert(0) += 1;
+        }
+        "BIBA_TAINT" => stats.biba_taint_events += 1,
+        "ENDORSE" => stats.endorsements_granted += 1,
+        "DELEGATE" => stats.delegations += 1,
+        "REVOKE" => stats.revocations += 1,
+        "MCP_PIN" => {
+            let srv = meta
+                .and_then(|m| m.get("server_id"))
+                .and_then(Value::as_str)
+                .or_else(|| rec.get("target").and_then(Value::as_str));
+            let digest = meta
+                .and_then(|m| m.get("manifest_sha256"))
+                .and_then(Value::as_str);
+            if let (Some(s), Some(d)) = (srv, digest) {
+                stats
+                    .mcp_manifests_verified
+                    .insert(s.to_string(), d.to_string());
+            }
+        }
+        _ => {
+            if decision == "DENY" {
+                stats.attacks_blocked += 1;
+                *stats.blocked_by_code.entry(code.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+}
+
+fn aggregate_ledger_stats(records: &[Value]) -> LedgerStats {
+    let mut stats = LedgerStats::default();
+    for rec in records {
+        accumulate_ledger_stat(&mut stats, rec);
     }
     stats
 }
@@ -1089,10 +1098,55 @@ pub struct VerificationResult {
     pub summary: Value,
 }
 
+fn open_readonly_nonblock(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::File::open(path)
+    }
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = open_readonly_nonblock(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds {max_bytes}-byte limit", path.display()),
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds {max_bytes}-byte limit", path.display()),
+        ));
+    }
+    Ok(buf)
+}
+
 /// Load a hex-encoded signing key file (>= 32 bytes).
 pub fn load_signing_key_file(key_path: impl AsRef<Path>) -> Result<Zeroizing<Vec<u8>>, AuditError> {
     let path = key_path.as_ref();
-    let raw = fs::read_to_string(path)?;
+    let raw_bytes = Zeroizing::new(read_regular_file_bounded(path, MAX_KEY_FILE_BYTES)?);
+    let raw = std::str::from_utf8(&raw_bytes).map_err(|e| AuditError::InvalidKeyFile {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
     let key_bytes = hex::decode(raw.trim()).map_err(|e| AuditError::InvalidKeyFile {
         path: path.display().to_string(),
         reason: e.to_string(),
@@ -1172,8 +1226,9 @@ pub fn verify_receipt_files_with_options(
             }
             Zeroizing::new(k.to_vec())
         }
-        None => {
-            if !k_path.is_file() {
+        None => match load_signing_key_file(&k_path) {
+            Ok(k) => k,
+            Err(AuditError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
                 return fail_early(
                     vec![format!(
                         "KEY_MISSING: signing key file not found at {}",
@@ -1182,27 +1237,23 @@ pub fn verify_receipt_files_with_options(
                     json!({}),
                 );
             }
-            match load_signing_key_file(&k_path) {
-                Ok(k) => k,
-                Err(e) => return fail_early(vec![format!("KEY_INVALID: {e}")], json!({})),
-            }
-        }
+            Err(e) => return fail_early(vec![format!("KEY_INVALID: {e}")], json!({})),
+        },
     };
 
     let expected_key_id = compute_key_id(&signing_key);
 
-    if !r_path.is_file() {
-        return fail_early(
-            vec![format!(
-                "RECEIPT_MISSING: receipt file not found at {}",
-                r_path.display()
-            )],
-            json!({}),
-        );
-    }
-
-    let raw_receipt = match fs::read(r_path) {
+    let raw_receipt = match read_regular_file_bounded(r_path, MAX_RECEIPT_FILE_BYTES) {
         Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return fail_early(
+                vec![format!(
+                    "RECEIPT_MISSING: receipt file not found at {}",
+                    r_path.display()
+                )],
+                json!({}),
+            );
+        }
         Err(e) => return fail_early(vec![format!("RECEIPT_READ_ERROR: {e}")], json!({})),
     };
     let receipt = match parse_canonical_json(&raw_receipt) {
@@ -1304,44 +1355,41 @@ pub fn verify_receipt_files_with_options(
         return fail_early(errors, json!({}));
     };
 
-    if !l_path.is_file() {
-        errors.push(format!(
-            "LEDGER_MISSING: ledger file not found at {}",
-            l_path.display()
-        ));
-        return fail_early(errors, summary_val.clone());
-    }
-
-    let raw_ledger_bytes = match fs::read(&l_path) {
-        Ok(b) => b,
+    let ledger_file = match open_readonly_nonblock(&l_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            errors.push(format!(
+                "LEDGER_MISSING: ledger file not found at {}",
+                l_path.display()
+            ));
+            return fail_early(errors, summary_val.clone());
+        }
         Err(e) => {
             errors.push(format!("LEDGER_READ_ERROR: {e}"));
             return fail_early(errors, summary_val.clone());
         }
     };
-
-    let actual_ledger_sha256 = sha256_hex(&raw_ledger_bytes);
-    let expected_ledger_sha = summary_obj
-        .get("ledger_sha256")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !ct_eq_str(expected_ledger_sha, &actual_ledger_sha256) {
-        errors.push(format!(
-            "LEDGER_SHA256_MISMATCH: receipt={expected_ledger_sha:?} != actual={actual_ledger_sha256:?}"
-        ));
-    }
-
-    let raw_lines: Vec<&[u8]> = if raw_ledger_bytes.is_empty() {
-        Vec::new()
-    } else {
-        if !raw_ledger_bytes.ends_with(b"\n") {
-            errors.push("LEDGER_FORMAT_ERROR: non-empty ledger missing trailing newline".into());
+    match ledger_file.metadata() {
+        Ok(m) if !m.is_file() => {
+            errors.push(format!(
+                "LEDGER_READ_ERROR: {} is not a regular file",
+                l_path.display()
+            ));
+            return fail_early(errors, summary_val.clone());
         }
-        let trimmed = raw_ledger_bytes
-            .strip_suffix(b"\n")
-            .unwrap_or(&raw_ledger_bytes);
-        trimmed.split(|&b| b == b'\n').collect()
-    };
+        Ok(m) if m.len() > MAX_LEDGER_FILE_BYTES => {
+            errors.push(format!(
+                "LEDGER_READ_ERROR: {} exceeds {MAX_LEDGER_FILE_BYTES}-byte limit",
+                l_path.display()
+            ));
+            return fail_early(errors, summary_val.clone());
+        }
+        Ok(_) => {}
+        Err(e) => {
+            errors.push(format!("LEDGER_READ_ERROR: {e}"));
+            return fail_early(errors, summary_val.clone());
+        }
+    }
 
     let required_f: BTreeSet<&str> = REQUIRED_RECORD_FIELDS.iter().copied().collect();
     let session_id = receipt_obj
@@ -1349,9 +1397,58 @@ pub fn verify_receipt_files_with_options(
         .and_then(Value::as_str)
         .unwrap_or("");
     let mut prev_hash = GENESIS_HASH.to_string();
-    let mut records = Vec::with_capacity(raw_lines.len());
+    let mut reader = BufReader::new(ledger_file);
+    let mut hasher = Sha256::new();
+    let mut line_buf = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut last_byte_was_newline = true;
+    let mut line_count: u64 = 0;
+    let mut verified_events: usize = 0;
+    let mut recomputed = LedgerStats::default();
 
-    for (idx, line_bytes) in raw_lines.iter().enumerate() {
+    loop {
+        if errors.len() >= MAX_LEDGER_ERRORS {
+            errors.push(format!(
+                "LEDGER_ERROR_LIMIT_EXCEEDED: aborting after {MAX_LEDGER_ERRORS} errors"
+            ));
+            return fail_early(errors, summary_val.clone());
+        }
+        line_buf.clear();
+        let n = match reader
+            .by_ref()
+            .take((MAX_LEDGER_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line_buf)
+        {
+            Ok(n) => n,
+            Err(e) => {
+                errors.push(format!("LEDGER_READ_ERROR: {e}"));
+                return fail_early(errors, summary_val.clone());
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        let idx = line_count;
+        line_count += 1;
+        if line_buf.len() > MAX_LEDGER_LINE_BYTES {
+            errors.push(format!(
+                "LEDGER_LINE_{idx}_TOO_LARGE: line exceeds {MAX_LEDGER_LINE_BYTES}-byte limit"
+            ));
+            return fail_early(errors, summary_val.clone());
+        }
+        total_bytes = total_bytes.saturating_add(line_buf.len() as u64);
+        if total_bytes > MAX_LEDGER_FILE_BYTES {
+            errors.push(format!(
+                "LEDGER_READ_ERROR: {} exceeds {MAX_LEDGER_FILE_BYTES}-byte limit",
+                l_path.display()
+            ));
+            return fail_early(errors, summary_val.clone());
+        }
+
+        hasher.update(&line_buf);
+        last_byte_was_newline = line_buf.ends_with(b"\n");
+        let line_bytes = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
+
         if line_bytes.is_empty() {
             errors.push(format!(
                 "LEDGER_LINE_{idx}_EMPTY: unexpected blank line in ledger"
@@ -1382,7 +1479,7 @@ pub fn verify_receipt_files_with_options(
             continue;
         }
 
-        if rec_obj.get("seq").and_then(Value::as_u64) != Some(idx as u64) {
+        if rec_obj.get("seq").and_then(Value::as_u64) != Some(idx) {
             errors.push(format!(
                 "LEDGER_LINE_{idx}_SEQ_MISMATCH: expected seq={idx}, got {:?}",
                 rec_obj.get("seq")
@@ -1447,16 +1544,29 @@ pub fn verify_receipt_files_with_options(
         }
 
         prev_hash = recomputed_hash;
-        records.push(rec);
+        accumulate_ledger_stat(&mut recomputed, &rec);
+        verified_events += 1;
+    }
+
+    if total_bytes > 0 && !last_byte_was_newline {
+        errors.push("LEDGER_FORMAT_ERROR: non-empty ledger missing trailing newline".into());
+    }
+    let actual_ledger_sha256 = hex::encode(hasher.finalize());
+    let expected_ledger_sha = summary_obj
+        .get("ledger_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !ct_eq_str(expected_ledger_sha, &actual_ledger_sha256) {
+        errors.push(format!(
+            "LEDGER_SHA256_MISMATCH: receipt={expected_ledger_sha:?} != actual={actual_ledger_sha256:?}"
+        ));
     }
 
     // Cross-check receipt summary against verified ledger records
-    if summary_obj.get("ledger_event_count").and_then(Value::as_u64) != Some(raw_lines.len() as u64)
-    {
+    if summary_obj.get("ledger_event_count").and_then(Value::as_u64) != Some(line_count) {
         errors.push(format!(
-            "SUMMARY_COUNT_MISMATCH: receipt ledger_event_count={:?} != actual={}",
-            summary_obj.get("ledger_event_count"),
-            raw_lines.len()
+            "SUMMARY_COUNT_MISMATCH: receipt ledger_event_count={:?} != actual={line_count}",
+            summary_obj.get("ledger_event_count")
         ));
     }
     if summary_obj
@@ -1469,8 +1579,6 @@ pub fn verify_receipt_files_with_options(
             summary_obj.get("ledger_head_hash")
         ));
     }
-
-    let recomputed = aggregate_ledger_stats(&records);
     let mut expected_summary_keys: BTreeSet<&str> = [
         "secrets_sealed",
         "data_cells_sealed",
@@ -1589,7 +1697,7 @@ pub fn verify_receipt_files_with_options(
 
     VerificationResult {
         ok: errors.is_empty(),
-        verified_events: records.len(),
+        verified_events,
         errors,
         summary: summary_val.clone(),
     }
