@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
@@ -12,6 +13,9 @@ from .canonical import CanonicalParseError, parse_canonical_json
 from .lattice import ScopePredicate
 from .membrane import MCPServerBinding, VeilCapBroker, VeilCapError
 from .reflection import seal_response_object
+
+MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024  # 8 MiB (matches Rust src/mcp.rs MAX_RPC_BYTES)
+MAX_SKIPPED_FRAMES = 1024  # matches Rust src/mcp.rs MAX_SKIPPED_BACKEND_FRAMES
 
 
 class _StdioUpstreamMCPError(Exception):
@@ -102,6 +106,31 @@ _COMBINATOR_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+def _read_bounded_mcp_line(stream: Any, max_bytes: int | None = None) -> bytes:
+    """Read one newline-delimited MCP frame capped strictly at `max_bytes` UTF-8 bytes."""
+    cap = MAX_MCP_FRAME_BYTES if max_bytes is None else max_bytes
+    if isinstance(stream, io.TextIOBase) or hasattr(stream, "encoding"):
+        raw_text = stream.readline(cap + 1)
+        if not raw_text:
+            return b""
+        raw_bytes = raw_text.encode("utf-8", errors="surrogateescape")
+    else:
+        raw_bytes = bytes(stream.readline(cap + 1))
+        if not raw_bytes:
+            return b""
+    if len(raw_bytes) > cap:
+        raise VeilCapError("I4_RESPONSE_TOO_LARGE", f"MCP frame exceeded {cap} bytes")
+    return raw_bytes
+
+
+def _write_mcp_line(stream: Any, line: str) -> None:
+    if isinstance(stream, io.TextIOBase) or hasattr(stream, "encoding"):
+        stream.write(line)
+    else:
+        stream.write(line.encode("utf-8"))
+    stream.flush()
+
+
 class _StdioBackendClient:
     """Thread-safe newline-delimited JSON-RPC 2.0 client over a child MCP server's stdio pipes."""
 
@@ -111,9 +140,6 @@ class _StdioBackendClient:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=sys.stderr,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
             env=env,
         )
         self._lock = threading.Lock()
@@ -125,29 +151,39 @@ class _StdioBackendClient:
             self._next_id += 1
             msg = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
             assert self._proc.stdin is not None and self._proc.stdout is not None
-            self._proc.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
-            self._proc.stdin.flush()
+            _write_mcp_line(self._proc.stdin, json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n")
 
+            skipped = 0
             while True:
-                line = self._proc.stdout.readline()
-                if not line:
+                raw_line = _read_bounded_mcp_line(self._proc.stdout)
+                if not raw_line:
                     rc = self._proc.poll()
                     raise RuntimeError(f"backend MCP server exited unexpectedly (code={rc})")
-                line = line.strip()
-                if not line:
+                trimmed = raw_line.strip(b" \t\r\n")
+                if not trimmed:
+                    skipped += 1
+                    if skipped > MAX_SKIPPED_FRAMES:
+                        raise RuntimeError("backend MCP server exceeded non-response frame limit")
                     continue
-                resp = json.loads(line)
-                if resp.get("id") == req_id:
+                resp = parse_canonical_json(trimmed)
+                if not isinstance(resp, dict):
+                    raise CanonicalParseError("backend MCP JSON-RPC response must be a JSON object")
+                resp_id = resp.get("id")
+                if not isinstance(resp_id, bool) and isinstance(resp_id, int) and resp_id == req_id:
+                    if resp.get("jsonrpc") != "2.0" or ("result" in resp) == ("error" in resp):
+                        raise CanonicalParseError("invalid backend JSON-RPC envelope")
                     if "error" in resp:
                         raise _StdioUpstreamMCPError(resp["error"])
                     return resp.get("result")
+                skipped += 1
+                if skipped > MAX_SKIPPED_FRAMES:
+                    raise RuntimeError("backend MCP server exceeded non-response frame limit")
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         with self._lock:
             msg = {"jsonrpc": "2.0", "method": method, "params": params or {}}
             assert self._proc.stdin is not None
-            self._proc.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
-            self._proc.stdin.flush()
+            _write_mcp_line(self._proc.stdin, json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n")
 
     def close(self) -> None:
         try:
@@ -156,11 +192,17 @@ class _StdioBackendClient:
         except Exception:
             pass
         try:
+            if self._proc.stdout:
+                self._proc.stdout.close()
+        except Exception:
+            pass
+        try:
             self._proc.terminate()
             self._proc.wait(timeout=2.0)
         except Exception:
             try:
                 self._proc.kill()
+                self._proc.wait(timeout=2.0)
             except Exception:
                 pass
 
@@ -317,7 +359,9 @@ class VeilCapStdioMCPProxy:
         # Notifications (no id) such as notifications/initialized
         if req_id is None:
             if method == "notifications/initialized":
-                self._backend.notify(method, params if isinstance(params, dict) else {})
+                notif_params = params if isinstance(params, dict) else {}
+                if not self.broker.store.find_handles_in_text(json.dumps(params, ensure_ascii=False)):
+                    self._backend.notify(method, notif_params)
             return None
 
         # Handshake / ping passthrough (one-shot initialize, fixes R3-12)
@@ -333,7 +377,7 @@ class VeilCapStdioMCPProxy:
                     },
                 }
             init_params = params if isinstance(params, dict) else {}
-            if self.broker.store.find_handles_in_text(json.dumps(init_params, ensure_ascii=False)):
+            if self.broker.store.find_handles_in_text(json.dumps(params, ensure_ascii=False)):
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -357,6 +401,26 @@ class VeilCapStdioMCPProxy:
                     origin_scope=ScopePredicate.bottom(),
                 )
                 return {"jsonrpc": "2.0", "id": req_id, "error": sealed_err}
+            except VeilCapError as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32001,
+                        "message": str(exc),
+                        "data": {"veilcap_code": exc.code},
+                    },
+                }
+            except (CanonicalParseError, RuntimeError) as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32001,
+                        "message": f"[I6_BACKEND_ERROR] {exc}",
+                        "data": {"veilcap_code": "I6_BACKEND_ERROR"},
+                    },
+                }
             sealed_res = (
                 seal_response_object(
                     res,
@@ -408,15 +472,41 @@ class VeilCapStdioMCPProxy:
                     "data": {"veilcap_code": exc.code},
                 },
             }
+        except (CanonicalParseError, RuntimeError) as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32001,
+                    "message": f"[I6_BACKEND_ERROR] {exc}",
+                    "data": {"veilcap_code": "I6_BACKEND_ERROR"},
+                },
+            }
 
     def serve(self, in_stream: TextIO = sys.stdin, out_stream: TextIO = sys.stdout) -> None:
         """Run the STDIO proxy loop until client EOF."""
         try:
-            for line in in_stream:
-                stripped = line.strip()
+            while True:
+                raw = _read_bounded_mcp_line(in_stream)
+                if not raw:
+                    break
+                stripped = raw.strip(b" \t\r\n")
                 if not stripped:
                     continue
-                resp = self.handle_line(stripped)
+                try:
+                    text_line = stripped.decode("utf-8", errors="strict")
+                except UnicodeDecodeError as exc:
+                    resp: dict[str, Any] | None = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32700,
+                            "message": f"[I4_CANONICAL_PARSE] invalid UTF-8 in JSON payload: {exc}",
+                            "data": {"veilcap_code": "I4_CANONICAL_PARSE"},
+                        },
+                    }
+                else:
+                    resp = self.handle_line(text_line)
                 if resp is not None:
                     out_stream.write(json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n")
                     out_stream.flush()

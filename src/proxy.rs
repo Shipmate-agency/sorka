@@ -14,9 +14,9 @@
 //!     (`I3_TUNNEL_HOST_MISMATCH`, `I3_TUNNEL_SCHEME_DOWNGRADE`)
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -29,9 +29,11 @@ use crate::canonical::{canonicalize_hostname, CanonicalError};
 use crate::store::DEFAULT_AGENT_ID;
 use crate::tls::{EphemeralCa, SniRejectCallback, TlsError};
 
+pub const MAX_ACTIVE_CONNECTIONS: usize = 64;
 pub(crate) const MAX_HEADER_LINE: usize = 65_536;
 const MAX_HEADER_COUNT: usize = 256;
 const MAX_BODY_BYTES: usize = 20 * 1024 * 1024; // 20 MiB
+const INITIAL_BODY_CAP: usize = 8 * 1024;
 const ALLOWED_METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
 /// Strictly parse `CONNECT host:port` (or `[ipv6]:port`) authority target.
@@ -103,6 +105,14 @@ fn format_url_authority(host: &str, port: u16) -> String {
     }
 }
 
+fn parse_strict_port(ps: &str) -> Option<u16> {
+    if !ps.is_empty() && ps.bytes().all(|b| b.is_ascii_digit()) {
+        ps.parse::<u16>().ok().filter(|&p| p >= 1)
+    } else {
+        None
+    }
+}
+
 fn matches_authority(host_header: &str, expected_host: &str, expected_port: u16, default_port: u16) -> bool {
     let raw = host_header.trim();
     if raw.is_empty() || raw.contains('@') || raw.contains('/') || raw.contains('?') || raw.contains('#') {
@@ -117,7 +127,7 @@ fn matches_authority(host_header: &str, expected_host: &str, expected_port: u16,
         let port = if tail.is_empty() {
             None
         } else if let Some(ps) = tail.strip_prefix(':') {
-            let Ok(p) = ps.parse::<u16>() else {
+            let Some(p) = parse_strict_port(ps) else {
                 return false;
             };
             Some(p)
@@ -129,7 +139,7 @@ fn matches_authority(host_header: &str, expected_host: &str, expected_port: u16,
         if h.contains(':') {
             return false;
         }
-        let Ok(p) = ps.parse::<u16>() else {
+        let Some(p) = parse_strict_port(ps) else {
             return false;
         };
         (h, Some(p))
@@ -168,6 +178,52 @@ fn http_reason(status: u16) -> &'static str {
     }
 }
 
+struct ActiveConnectionGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveConnectionGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        while cur < limit {
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn reject_saturated_connection(mut stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    write_deny_response(
+        &mut stream,
+        "I4_PROXY_BUSY",
+        "proxy active connection limit reached",
+        503,
+    );
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_nonblocking(true);
+    let mut discard = [0u8; 2048];
+    for _ in 0..4 {
+        match stream.read(&mut discard) {
+            Ok(n) if n > 0 => continue,
+            _ => break,
+        }
+    }
+}
+
 /// Real local HTTP + Ephemeral-CA HTTPS MITM proxy bound to `127.0.0.1` backed by `VeilCapBroker`.
 pub struct VeilCapHttpProxy {
     pub broker: Arc<VeilCapBroker>,
@@ -177,6 +233,8 @@ pub struct VeilCapHttpProxy {
     ca: Arc<Mutex<Option<Arc<EphemeralCa>>>>,
     listener: Option<TcpListener>,
     shutdown: Arc<AtomicBool>,
+    active_connections: Arc<AtomicUsize>,
+    max_connections: usize,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -199,8 +257,19 @@ impl VeilCapHttpProxy {
             ca: Arc::new(Mutex::new(None)),
             listener: Some(listener),
             shutdown: Arc::new(AtomicBool::new(false)),
+            active_connections: Arc::new(AtomicUsize::new(0)),
+            max_connections: MAX_ACTIVE_CONNECTIONS,
             accept_thread: None,
         })
+    }
+
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = max_connections.max(1);
+        self
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::Acquire)
     }
 
     pub fn proxy_url(&self) -> String {
@@ -244,6 +313,8 @@ impl VeilCapHttpProxy {
         let broker = Arc::clone(&self.broker);
         let ca_slot = Arc::clone(&self.ca);
         let shutdown = Arc::clone(&self.shutdown);
+        let active_connections = Arc::clone(&self.active_connections);
+        let max_connections = self.max_connections;
         let enable_https_mitm = self.enable_https_mitm;
 
         let handle = thread::spawn(move || {
@@ -253,9 +324,16 @@ impl VeilCapHttpProxy {
                         if shutdown.load(Ordering::Acquire) {
                             break;
                         }
+                        let Some(conn_guard) =
+                            ActiveConnectionGuard::try_acquire(&active_connections, max_connections)
+                        else {
+                            reject_saturated_connection(stream);
+                            continue;
+                        };
                         let b = Arc::clone(&broker);
                         let c = Arc::clone(&ca_slot);
-                        thread::spawn(move || {
+                        let _ = thread::Builder::new().spawn(move || {
+                            let _conn_guard = conn_guard;
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
                             handle_client_connection(stream, b, c, enable_https_mitm);
@@ -482,6 +560,35 @@ fn write_deny_response<W: Write>(writer: &mut W, code: &str, detail: &str, statu
     );
 }
 
+fn read_bounded_body<R: Read>(reader: &mut R, content_len: usize) -> std::io::Result<Vec<u8>> {
+    if content_len == 0 {
+        return Ok(Vec::new());
+    }
+    if content_len > MAX_BODY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Content-Length exceeds MAX_BODY_BYTES",
+        ));
+    }
+    let mut buf = Vec::with_capacity(content_len.min(INITIAL_BODY_CAP));
+    let mut chunk = [0u8; INITIAL_BODY_CAP];
+    while buf.len() < content_len {
+        let want = (content_len - buf.len()).min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "premature EOF while reading HTTP request body",
+                ));
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(buf)
+}
+
 fn ensure_ca_shared(ca_slot: &Arc<Mutex<Option<Arc<EphemeralCa>>>>) -> Result<Arc<EphemeralCa>, TlsError> {
     let mut guard = ca_slot.lock().unwrap();
     if let Some(ca) = guard.as_ref() {
@@ -583,10 +690,9 @@ fn handle_client_connection(
         },
     };
 
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 && reader.read_exact(&mut body).is_err() {
+    let Ok(body) = read_bounded_body(&mut reader, content_len) else {
         return;
-    }
+    };
 
     let first_host_hdr = host_headers.first().copied().unwrap_or("").to_string();
 
@@ -937,10 +1043,9 @@ fn serve_https_tunnel(
             },
         };
 
-        let mut body = vec![0u8; content_len];
-        if content_len > 0 && reader.read_exact(&mut body).is_err() {
+        let Ok(body) = read_bounded_body(&mut reader, content_len) else {
             break;
-        }
+        };
 
         let conn_hdr = head
             .headers
@@ -997,4 +1102,63 @@ fn serve_https_tunnel(
 /// Export helper to confirm a PEM file exists (re-exported convenience).
 pub fn verify_ca_bundle_exists(path: &Path) -> bool {
     path.is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_authority_rejects_plus_prefixed_and_invalid_ports() {
+        assert!(matches_authority("example.com:443", "example.com", 443, 443));
+        assert!(matches_authority("example.com", "example.com", 443, 443));
+        assert!(matches_authority("[::1]:8443", "::1", 8443, 443));
+        assert!(!matches_authority("example.com:+443", "example.com", 443, 443));
+        assert!(!matches_authority("[::1]:+8443", "::1", 8443, 443));
+        assert!(!matches_authority("example.com:0", "example.com", 0, 443));
+        assert!(!matches_authority("example.com:", "example.com", 443, 443));
+        assert!(!matches_authority("[::1]:", "::1", 443, 443));
+    }
+
+    #[test]
+    fn read_bounded_body_incremental_eof_and_eintr() {
+        struct EintrThenShortReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            interrupted: bool,
+        }
+        impl Read for EintrThenShortReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "eintr"));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = (self.data.len() - self.pos).min(buf.len()).min(5);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        // Premature EOF when client claims 20 MiB but closes after 12 bytes
+        let mut short = EintrThenShortReader {
+            data: b"partial-body",
+            pos: 0,
+            interrupted: false,
+        };
+        let err = read_bounded_body(&mut short, MAX_BODY_BYTES).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // Exact read across EINTR + multiple small reads
+        let mut exact = EintrThenShortReader {
+            data: b"hello-incremental-world",
+            pos: 0,
+            interrupted: false,
+        };
+        let got = read_bounded_body(&mut exact, 23).unwrap();
+        assert_eq!(got, b"hello-incremental-world");
+    }
 }
